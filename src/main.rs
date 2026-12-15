@@ -36,9 +36,6 @@ enum Mode {
     Active {
         source: ActiveSource,
         state: OverlayState,
-        /// Counts rendered frames while window alpha is 0 so we reveal atomically after frame 1
-        /// is already in the swapchain (zero white flash / zero 2nd-monitor jitter).
-        frames_drawn: u8,
         revealed: bool,
     },
 }
@@ -49,14 +46,12 @@ struct ShutterApp {
     mode: Mode,
     show_stats: bool,
     initialized_hide: bool,
-    release_idle_secs: Option<f64>,
-    last_hidden_at: Option<f64>,
-    dxgi_released: bool,
-    gl: Option<std::sync::Arc<eframe::glow::Context>>,
+    release_idle_secs: Option<u64>,
+    idle_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl ShutterApp {
-    fn new(cc: &eframe::CreationContext<'_>, force_bitblt: bool, release_idle_secs: Option<f64>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, force_bitblt: bool, release_idle_secs: Option<u64>) -> Self {
         setup_fonts_and_style(&cc.egui_ctx);
         if let Some(gl) = &cc.gl {
             vignette_gl::precompile(gl);
@@ -78,21 +73,39 @@ impl ShutterApp {
             platform::trim_working_set();
             std::thread::spawn(|| {
                 std::thread::sleep(Duration::from_millis(1500));
-                platform::trim_working_set();
+                if !tray_hook::is_overlay_active() {
+                    platform::trim_working_set();
+                }
             });
         }
 
-        Self {
+        let idle_gen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let app = Self {
             rx,
             hwnd,
             mode: Mode::Hidden,
             show_stats: false,
             initialized_hide: hwnd != 0,
             release_idle_secs,
-            last_hidden_at: None,
-            dxgi_released: false,
-            gl: cc.gl.clone(),
-        }
+            idle_gen,
+        };
+        app.schedule_idle_release();
+        app
+    }
+
+    fn schedule_idle_release(&self) {
+        let Some(secs) = self.release_idle_secs else {
+            return;
+        };
+        let gen = self.idle_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let gen_ref = self.idle_gen.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(secs));
+            if gen_ref.load(std::sync::atomic::Ordering::SeqCst) == gen && !tray_hook::is_overlay_active() {
+                dxgi_capture::release_resources();
+                platform::trim_working_set();
+            }
+        });
     }
 
     fn ensure_hwnd(&mut self) {
@@ -106,17 +119,14 @@ impl ShutterApp {
         }
     }
 
-    fn hide_immediately(&mut self, ctx: &egui::Context, now: f64) {
+    fn hide_immediately(&mut self) {
         self.mode = Mode::Hidden;
-        self.last_hidden_at = Some(now);
         vignette_gl::unlock_interop();
         platform::set_window_alpha(self.hwnd, 0);
         tray_hook::set_overlay_active(false);
         platform::hide_to_tray(self.hwnd);
         platform::trim_working_set();
-        if let Some(secs) = self.release_idle_secs {
-            ctx.request_repaint_after(Duration::from_secs_f64(secs + 0.1));
-        }
+        self.schedule_idle_release();
     }
 
     fn upload_desktop_texture(ctx: &egui::Context, desktop: &CapturedDesktop) -> egui::TextureHandle {
@@ -159,16 +169,15 @@ impl eframe::App for ShutterApp {
         // Hide immediately on first frame so Shutter starts silently in the system tray.
         if !self.initialized_hide && self.hwnd != 0 {
             self.initialized_hide = true;
-            self.last_hidden_at = Some(now);
             platform::hide_to_tray(self.hwnd);
             platform::trim_working_set();
             std::thread::spawn(|| {
                 std::thread::sleep(Duration::from_millis(1500));
-                platform::trim_working_set();
+                if !tray_hook::is_overlay_active() {
+                    platform::trim_working_set();
+                }
             });
-            if let Some(secs) = self.release_idle_secs {
-                ctx.request_repaint_after(Duration::from_secs_f64(secs + 0.1));
-            }
+            self.schedule_idle_release();
             return;
         }
 
@@ -176,7 +185,7 @@ impl eframe::App for ShutterApp {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
                 AppEvent::CapturedGpu { frame, cursor } => {
-                    self.dxgi_released = false;
+                    self.idle_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     bench::record_upload(0.0);
                     let monitors = frame.monitors.iter().map(|m| m.rect).collect();
                     let state = OverlayState {
@@ -195,7 +204,6 @@ impl eframe::App for ShutterApp {
                     self.mode = Mode::Active {
                         source: ActiveSource::Gpu(frame),
                         state,
-                        frames_drawn: 0,
                         revealed: false,
                     };
                     ctx.request_repaint();
@@ -224,14 +232,13 @@ impl eframe::App for ShutterApp {
                     self.mode = Mode::Active {
                         source: ActiveSource::Cpu { desktop, tex },
                         state,
-                        frames_drawn: 0,
                         revealed: false,
                     };
                     ctx.request_repaint();
                 }
                 AppEvent::Cancel => {
                     if matches!(self.mode, Mode::Active { .. }) {
-                        self.hide_immediately(ctx, now);
+                        self.hide_immediately();
                     }
                 }
                 AppEvent::Quit => {
@@ -243,39 +250,19 @@ impl eframe::App for ShutterApp {
 
         match &mut self.mode {
             Mode::Hidden => {
-                // Guard against eframe's post-frame-0 `set_visible(true)` re-showing the window
-                if platform::is_window_visible(self.hwnd) {
-                    platform::hide_to_tray(self.hwnd);
-                }
-                // Optional idle VRAM release (--release-idle <secs>) to measure warm vs cold tradeoff
-                if let (Some(secs), Some(t_hide)) = (self.release_idle_secs, self.last_hidden_at) {
-                    if !self.dxgi_released && (now - t_hide) >= secs {
-                        self.dxgi_released = true;
-                        if let Some(gl) = &self.gl {
-                            vignette_gl::release_interop(gl);
-                        }
-                        dxgi_capture::release_resources();
-                        platform::trim_working_set();
-                    }
-                }
+                // Early return: zero drawing, zero repaints, 0.00% CPU at idle.
                 return;
             }
             Mode::Active {
                 source,
                 state,
-                frames_drawn,
                 revealed,
+                ..
             } => {
-                // Atomically flip layered window alpha 0 -> 255 once frame 0 has been presented
-                // by OpenGL, completely eliminating any white rectangle or swapchain jitter.
-                if !*revealed && *frames_drawn >= 1 {
-                    *revealed = true;
-                    state.opened_at = now;
-                    platform::reveal_overlay(self.hwnd);
-                    bench::set_overlay_active(true);
-                    bench::mark_revealed();
-                } else if *revealed {
+                if *revealed {
                     bench::record_frame(ctx.input(|i| i.stable_dt) * 1000.0, state.drag_start.is_some());
+                } else {
+                    state.opened_at = now;
                 }
 
                 let mut acts = Vec::new();
@@ -283,15 +270,19 @@ impl eframe::App for ShutterApp {
                     ActiveSource::Gpu(frame) => DesktopBg::Gpu(frame),
                     ActiveSource::Cpu { tex, .. } => DesktopBg::Cpu(tex),
                 };
+                let hwnd = self.hwnd;
+                let need_reveal = !*revealed;
                 egui::CentralPanel::default()
                     .frame(egui::Frame::none())
                     .show(ctx, |ui| {
                         overlay::draw(ctx, ui, bg, state, self.show_stats, now, &mut acts);
+                        if need_reveal {
+                            vignette_gl::schedule_reveal_after_paint(ui.painter(), ctx.screen_rect(), hwnd);
+                        }
                     });
 
-                if !*revealed {
-                    *frames_drawn = frames_drawn.saturating_add(1);
-                    ctx.request_repaint();
+                if need_reveal {
+                    *revealed = true;
                 }
 
                 for act in acts {
@@ -300,7 +291,7 @@ impl eframe::App for ShutterApp {
                             self.show_stats = !self.show_stats;
                         }
                         Act::Cancel => {
-                            self.hide_immediately(ctx, now);
+                            self.hide_immediately();
                             break;
                         }
                         Act::Commit(sel_rect) => {
@@ -357,7 +348,7 @@ impl eframe::App for ShutterApp {
                                     }
                                 }
                             }
-                            self.hide_immediately(ctx, now);
+                            self.hide_immediately();
                             break;
                         }
                     }
@@ -435,7 +426,7 @@ fn main() -> eframe::Result<()> {
         .iter()
         .position(|a| a == "--release-idle")
         .and_then(|pos| args.get(pos + 1))
-        .and_then(|s| s.parse::<f64>().ok());
+        .and_then(|s| s.parse::<u64>().ok());
 
     // 2. Per-Monitor V2 DPI awareness for exact multi-monitor physical pixel coordinates.
     platform::enable_per_monitor_dpi();

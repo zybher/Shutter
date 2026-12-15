@@ -529,27 +529,21 @@ pub fn supports_dx_interop() -> bool {
     *SUPPORTED.get_or_init(|| unsafe { WglDxFns::load().is_some() })
 }
 
-/// Unregisters all `WGL_NV_DX_interop2` textures and closes the interop device so DXGI/D3D11
-/// can be torn down cleanly to release idle VRAM.
-pub fn release_interop(gl: &glow::Context) {
-    let mut guard = state_lock().lock().unwrap();
-    let GlState::Ready(res) = &mut *guard else {
-        return;
+/// Flushes the Frame-0 GL draw commands and immediately flips layered alpha 0 -> 255,
+/// cutting 1 full VSync (~6-10 ms) from hotkey -> reveal while staying zero-flash.
+pub fn schedule_reveal_after_paint(p: &egui::Painter, rect: Rect, hwnd: crate::platform::Hwnd) {
+    let callback = PaintCallback {
+        rect,
+        callback: Arc::new(egui_glow::CallbackFn::new(move |_info, painter| {
+            unsafe {
+                painter.gl().flush();
+            }
+            crate::platform::reveal_overlay(hwnd);
+            crate::bench::set_overlay_active(true);
+            crate::bench::mark_revealed();
+        })),
     };
-    if let Some(mut old) = res.interop.take() {
-        unsafe {
-            if old.locked && !old.textures.is_empty() {
-                let mut objs: Vec<isize> = old.textures.iter().map(|t| t.interop_obj).collect();
-                (old.fns.unlock_objects)(old.hdev, objs.len() as i32, objs.as_mut_ptr());
-                old.locked = false;
-            }
-            for t in old.textures {
-                (old.fns.unregister_object)(old.hdev, t.interop_obj);
-                gl.delete_texture(t.gl_tex);
-            }
-            (old.fns.close_device)(old.hdev);
-        }
-    }
+    p.add(callback);
 }
 
 /// Unlocks all `WGL_NV_DX_interop2` textures so D3D11 can safely readback or update them.

@@ -85,6 +85,10 @@ pub fn set_overlay_active(active: bool) {
     crate::bench::set_overlay_active(active);
 }
 
+pub fn is_overlay_active() -> bool {
+    OVERLAY_ACTIVE.load(Ordering::Acquire)
+}
+
 pub fn request_shutdown() {
     let hwnd = TRAY_HWND.load(Ordering::Relaxed);
     if hwnd != 0 {
