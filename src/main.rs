@@ -231,6 +231,10 @@ impl eframe::App for ShutterApp {
 
         match &mut self.mode {
             Mode::Hidden => {
+                // Guard against eframe's post-frame-0 `set_visible(true)` re-showing the window
+                if platform::is_window_visible(self.hwnd) {
+                    platform::hide_to_tray(self.hwnd);
+                }
                 // Optional idle VRAM release (--release-idle <secs>) to measure warm vs cold tradeoff
                 if let (Some(secs), Some(t_hide)) = (self.release_idle_secs, self.last_hidden_at) {
                     if !self.dxgi_released && (now - t_hide) >= secs {
@@ -427,6 +431,7 @@ fn main() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(WINDOW_TITLE)
         .with_inner_size([320.0, 200.0])
+        .with_visible(false)
         .with_decorations(false)
         .with_resizable(false)
         .with_taskbar(false)

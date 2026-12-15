@@ -37,6 +37,7 @@ const HWND_TOPMOST: Hwnd = -1;
 const SWP_NOACTIVATE: u32 = 0x0010;
 const SWP_FRAMECHANGED: u32 = 0x0020;
 const SWP_SHOWWINDOW: u32 = 0x0040;
+const SWP_HIDEWINDOW: u32 = 0x0080;
 const SWP_NOOWNERZORDER: u32 = 0x0200;
 
 const SM_XVIRTUALSCREEN: i32 = 76;
@@ -122,6 +123,7 @@ extern "system" {
     fn SetProcessDpiAwarenessContext(value: isize) -> i32;
     fn FindWindowW(class: *const u16, title: *const u16) -> Hwnd;
     fn ShowWindow(hwnd: Hwnd, cmd: i32) -> i32;
+    fn IsWindowVisible(hwnd: Hwnd) -> i32;
     fn SetWindowPos(hwnd: Hwnd, after: Hwnd, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
     fn GetWindowLongPtrW(hwnd: Hwnd, index: i32) -> isize;
     fn SetWindowLongPtrW(hwnd: Hwnd, index: i32, new_long: isize) -> isize;
@@ -257,7 +259,8 @@ pub fn configure_overlay_window(hwnd: Hwnd) {
         );
         SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
 
-        // Pre-size once at startup while invisible so the full-desktop GL swapchain is already warm.
+        // Pre-size once at startup while explicitly HIDDEN so the full-desktop GL swapchain is ready
+        // and never flashes grey over the desktop.
         let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
         let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
         let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
@@ -270,10 +273,17 @@ pub fn configure_overlay_window(hwnd: Hwnd) {
                 vy,
                 vw,
                 vh,
-                SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                SWP_FRAMECHANGED | SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
             );
         }
     }
+}
+
+pub fn is_window_visible(hwnd: Hwnd) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    unsafe { IsWindowVisible(hwnd) != 0 }
 }
 
 /// Sets the overlay window's layered opacity (0 = invisible while resizing/uploading, 255 = visible).
