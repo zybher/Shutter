@@ -70,12 +70,24 @@ impl ShutterApp {
         let (tx, rx) = mpsc::channel();
         tray_hook::spawn(tx, cc.egui_ctx.clone());
 
+        let hwnd = platform::find_window_by_title(WINDOW_TITLE);
+        if hwnd != 0 {
+            platform::configure_overlay_window(hwnd);
+            tray_hook::set_overlay_hwnd(hwnd);
+            platform::hide_to_tray(hwnd);
+            platform::trim_working_set();
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_millis(1500));
+                platform::trim_working_set();
+            });
+        }
+
         Self {
             rx,
-            hwnd: 0,
+            hwnd,
             mode: Mode::Hidden,
             show_stats: false,
-            initialized_hide: false,
+            initialized_hide: hwnd != 0,
             release_idle_secs,
             last_hidden_at: None,
             dxgi_released: false,
