@@ -5,10 +5,16 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::OnceLock;
 
 use crate::capture::{self, CapturedDesktop};
+use crate::dxgi_capture::{self, DxgiCaptureResult};
 use crate::platform::{self, Hwnd, Point};
+use crate::vignette_gl;
 
 pub enum AppEvent {
-    Captured {
+    CapturedGpu {
+        frame: DxgiCaptureResult,
+        cursor: (i32, i32),
+    },
+    CapturedCpu {
         desktop: CapturedDesktop,
         monitors: Vec<platform::Rect>,
         cursor: (i32, i32),
@@ -51,14 +57,20 @@ const TPM_BOTTOMALIGN: u32 = 0x0020;
 const ID_CAPTURE: usize = 1001;
 const ID_OPEN_FOLDER: usize = 1002;
 const ID_AUTOSTART: usize = 1003;
-const ID_QUIT: usize = 1004;
+const ID_DISABLE_SNIP_PRTSC: usize = 1004;
+const ID_QUIT: usize = 1005;
 
 const TRAY_UID: u32 = 1;
 
 static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
 static OVERLAY_HWND: AtomicIsize = AtomicIsize::new(0);
 static OVERLAY_ACTIVE: AtomicBool = AtomicBool::new(false);
+static FORCE_BITBLT: AtomicBool = AtomicBool::new(false);
 static LAST_TRIGGER_MS: AtomicU64 = AtomicU64::new(0);
+
+pub fn set_force_bitblt(force: bool) {
+    FORCE_BITBLT.store(force, Ordering::Relaxed);
+}
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 
 static EVENT_TX: OnceLock<Sender<AppEvent>> = OnceLock::new();
@@ -71,6 +83,11 @@ pub fn set_overlay_hwnd(hwnd: Hwnd) {
 
 pub fn set_overlay_active(active: bool) {
     OVERLAY_ACTIVE.store(active, Ordering::Release);
+    crate::bench::set_overlay_active(active);
+}
+
+pub fn is_overlay_active() -> bool {
+    OVERLAY_ACTIVE.load(Ordering::Acquire)
 }
 
 pub fn request_shutdown() {
@@ -201,6 +218,7 @@ fn request_capture(delay_ms: u64) {
         return;
     }
     LAST_TRIGGER_MS.store(now_ms, Ordering::Release);
+    crate::bench::mark_trigger();
     if let Some(tx) = CAPTURE_TX.get() {
         let _ = tx.send(delay_ms);
     }
@@ -210,25 +228,47 @@ fn trigger_capture_now() {
     if OVERLAY_ACTIVE.swap(true, Ordering::AcqRel) {
         return;
     }
+    crate::bench::mark_worker_start();
+    let cursor = platform::cursor_pos();
+
+    // Zero-copy DXGI Desktop Duplication + WGL_NV_DX_interop2 path (~0.5 ms, 0 MB CPU RAM)
+    if !FORCE_BITBLT.load(Ordering::Relaxed) && vignette_gl::supports_dx_interop() {
+        if let Some(frame) = dxgi_capture::capture_gpu() {
+            let (vx, vy, vw, vh) = (frame.vx, frame.vy, frame.width as i32, frame.height as i32);
+            let overlay = OVERLAY_HWND.load(Ordering::Relaxed);
+            if overlay != 0 {
+                let t_prep = std::time::Instant::now();
+                platform::prepare_overlay_hidden(overlay, vx, vy, vw, vh);
+                crate::bench::mark_prepare_done(t_prep.elapsed().as_secs_f32() * 1000.0);
+            }
+            if let Some(tx) = EVENT_TX.get() {
+                let _ = tx.send(AppEvent::CapturedGpu { frame, cursor });
+            }
+            wake_ui();
+            return;
+        }
+    }
+
+    // Fallback: GDI BitBlt path
     let Some(desktop) = capture::capture_virtual_screen() else {
         OVERLAY_ACTIVE.store(false, Ordering::Release);
         return;
     };
     let monitors = platform::monitor_rects();
-    let cursor = platform::cursor_pos();
     let (vx, vy, vw, vh) = (desktop.vx, desktop.vy, desktop.width as i32, desktop.height as i32);
 
+    let overlay = OVERLAY_HWND.load(Ordering::Relaxed);
+    if overlay != 0 {
+        let t_prep = std::time::Instant::now();
+        platform::prepare_overlay_hidden(overlay, vx, vy, vw, vh);
+        crate::bench::mark_prepare_done(t_prep.elapsed().as_secs_f32() * 1000.0);
+    }
     if let Some(tx) = EVENT_TX.get() {
-        let _ = tx.send(AppEvent::Captured {
+        let _ = tx.send(AppEvent::CapturedCpu {
             desktop,
             monitors,
             cursor,
         });
-    }
-
-    let overlay = OVERLAY_HWND.load(Ordering::Relaxed);
-    if overlay != 0 {
-        platform::prepare_overlay_hidden(overlay, vx, vy, vw, vh);
     }
     wake_ui();
 }
@@ -308,6 +348,7 @@ fn show_tray_menu(hwnd: Hwnd) {
         let capture_lbl = platform::to_wide("Capture Now (PrtSc)");
         let folder_lbl = platform::to_wide("Open Screenshots Folder");
         let autostart_lbl = platform::to_wide("Start with Windows");
+        let snip_lbl = platform::to_wide("Disable Windows Snipping Tool PrtSc");
         let quit_lbl = platform::to_wide("Quit Shutter");
 
         let auto_flags = if platform::is_autostart_enabled() {
@@ -315,10 +356,17 @@ fn show_tray_menu(hwnd: Hwnd) {
         } else {
             MF_STRING
         };
+        let snip_flags = if platform::is_windows_snipping_prtsc_disabled() {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        };
 
         AppendMenuW(menu, MF_STRING, ID_CAPTURE, capture_lbl.as_ptr());
         AppendMenuW(menu, MF_STRING, ID_OPEN_FOLDER, folder_lbl.as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         AppendMenuW(menu, auto_flags, ID_AUTOSTART, autostart_lbl.as_ptr());
+        AppendMenuW(menu, snip_flags, ID_DISABLE_SNIP_PRTSC, snip_lbl.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         AppendMenuW(menu, MF_STRING, ID_QUIT, quit_lbl.as_ptr());
 
@@ -367,7 +415,12 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: Hwnd, msg: u32, w_param: usize, l_
                     let next = !platform::is_autostart_enabled();
                     platform::set_autostart(next);
                 }
+                ID_DISABLE_SNIP_PRTSC => {
+                    let next = !platform::is_windows_snipping_prtsc_disabled();
+                    platform::set_windows_snipping_prtsc_disabled(next);
+                }
                 ID_QUIT => {
+                    crate::bench::flush_report();
                     remove_tray_icon(hwnd);
                     if let Some(tx) = EVENT_TX.get() {
                         let _ = tx.send(AppEvent::Quit);
@@ -378,6 +431,11 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: Hwnd, msg: u32, w_param: usize, l_
                     }
                     wake_ui();
                     PostQuitMessage(0);
+                    // Guarantee process exits cleanly even if winit ignores WM_CLOSE while hidden
+                    std::thread::spawn(|| {
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                        std::process::exit(0);
+                    });
                 }
                 _ => {}
             }

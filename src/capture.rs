@@ -125,8 +125,11 @@ pub fn capture_virtual_screen() -> Option<CapturedDesktop> {
         }
 
         let old = SelectObject(hdc_mem, hbm);
+        let t_blt = Instant::now();
         let ok = BitBlt(hdc_mem, 0, 0, vw, vh, hdc_screen, vx, vy, SRCCOPY | CAPTUREBLT);
+        let bitblt_ms = t_blt.elapsed().as_secs_f32() * 1000.0;
 
+        let t_swiz = Instant::now();
         let byte_len = (vw as usize) * (vh as usize) * 4;
         let mut rgba = vec![0u8; byte_len];
 
@@ -140,6 +143,7 @@ pub fn capture_virtual_screen() -> Option<CapturedDesktop> {
                 dst_px[3] = 255;
             }
         }
+        let swizzle_ms = t_swiz.elapsed().as_secs_f32() * 1000.0;
 
         SelectObject(hdc_mem, old);
         DeleteObject(hbm);
@@ -150,13 +154,16 @@ pub fn capture_virtual_screen() -> Option<CapturedDesktop> {
             return None;
         }
 
+        let total_ms = t0.elapsed().as_secs_f32() * 1000.0;
+        crate::bench::record_capture(crate::bench::CaptureBackend::BitBlt, bitblt_ms, swizzle_ms);
+
         Some(CapturedDesktop {
             vx,
             vy,
             width: vw as u32,
             height: vh as u32,
             rgba,
-            capture_ms: t0.elapsed().as_secs_f32() * 1000.0,
+            capture_ms: total_ms,
         })
     }
 }

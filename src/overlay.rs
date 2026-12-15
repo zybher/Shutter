@@ -3,9 +3,15 @@ use eframe::egui::{
 };
 
 use crate::anim;
+use crate::dxgi_capture::DxgiCaptureResult;
 use crate::platform;
 use crate::theme;
 use crate::vignette_gl;
+
+pub enum DesktopBg<'a> {
+    Gpu(&'a DxgiCaptureResult),
+    Cpu(&'a egui::TextureHandle),
+}
 
 pub enum Act {
     Commit(Rect),
@@ -52,7 +58,7 @@ impl OverlayState {
 pub fn draw(
     ctx: &egui::Context,
     ui: &mut egui::Ui,
-    tex: &egui::TextureHandle,
+    bg: DesktopBg<'_>,
     st: &mut OverlayState,
     show_stats: bool,
     now: f64,
@@ -115,10 +121,16 @@ pub fn draw(
     let open_t = ((now - st.opened_at) / dur).clamp(0.0, 1.0) as f32;
     let dim_k = anim::cubic_out(open_t);
 
-    // Continuous smooth wave & fluid pill animation ONLY while the overlay is open (0% CPU once hidden!)
+    // Keep cursor & drag locked at full native refresh rate; when pointer is completely still,
+    // tick the slow ambient wave at 60 Hz to cut idle-overlay GPU usage on high-refresh displays.
     let elapsed_s = (now - st.opened_at).max(0.0) as f32;
+    let pointer_moved = ctx.input(|i| i.pointer.delta().length_sq() > 0.0);
     if anim::anim_k() > 0.0 {
-        ctx.request_repaint();
+        if open_t < 1.0 || st.drag_start.is_some() || st.click_ripple.is_some() || pointer_moved {
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
     }
 
     let is_dragging = st.drag_start.is_some();
@@ -127,13 +139,23 @@ pub fn draw(
 
     let p = ui.painter();
 
-    // 1. Frozen multi-monitor desktop texture
-    p.image(
-        tex.id(),
-        screen,
-        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-        Color32::WHITE,
-    );
+    // 1. Frozen multi-monitor desktop background (zero-copy GPU shared textures or CPU fallback)
+    match bg {
+        DesktopBg::Gpu(frame) => {
+            for mon in &frame.monitors {
+                let mon_rect = map_monitor(mon.rect, st, screen);
+                vignette_gl::paint_shared_desktop(p, mon_rect, frame.d3d_device, frame.generation, mon.dx_tex);
+            }
+        }
+        DesktopBg::Cpu(tex) => {
+            p.image(
+                tex.id(),
+                screen,
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+    }
 
     // 2. Dim veil with clean 4-rect cutout around the active selection
     let active_sel = st.selection_rect(shift_held).map(|r| r.intersect(screen));
@@ -164,9 +186,9 @@ pub fn draw(
         }
     }
 
-    // 4. Glowing mint-green dotted selection border & matching fluid-green dimensions pill
+    // 4. Glowing mint-green dotted selection border (single GPU SDF pass!) & matching fluid-green dimensions pill
     if let Some(sel) = active_sel {
-        draw_glowing_dotted_rect(p, sel, elapsed_s);
+        vignette_gl::paint_dotted_rect(p, sel, elapsed_s, 1.0);
 
         let (pw, ph) = selection_pixel_size(sel, screen, st.img_w, st.img_h);
         let mon = monitor_containing_point(st, screen, sel.center());
@@ -223,50 +245,6 @@ pub fn selection_pixel_bounds(sel: Rect, screen: Rect, img_w: u32, img_h: u32) -
 fn selection_pixel_size(sel: Rect, screen: Rect, img_w: u32, img_h: u32) -> (u32, u32) {
     let (x0, y0, x1, y1) = selection_pixel_bounds(sel, screen, img_w, img_h);
     (x1.saturating_sub(x0), y1.saturating_sub(y0))
-}
-
-fn draw_glowing_dotted_edge(p: &egui::Painter, a: Pos2, b: Pos2, phase: f32) {
-    let delta = b - a;
-    let len = delta.length();
-    if len < 1.0 {
-        return;
-    }
-    let dir = delta / len;
-    let dash = 5.0_f32;
-    let gap = 4.0_f32;
-    let step = dash + gap;
-
-    let glow_wide = Stroke::new(5.5_f32, theme::accent_glow(36));
-    let glow_mid = Stroke::new(3.0_f32, theme::accent_glow(92));
-    let core = Stroke::new(1.5_f32, Color32::from_rgb(132, 255, 184));
-
-    let mut dist = -(phase.rem_euclid(step));
-    while dist < len {
-        let s0 = dist.max(0.0);
-        let s1 = (dist + dash).min(len);
-        if s1 > s0 {
-            let p0 = a + dir * s0;
-            let p1 = a + dir * s1;
-            p.line_segment([p0, p1], glow_wide);
-            p.line_segment([p0, p1], glow_mid);
-            p.line_segment([p0, p1], core);
-        }
-        dist += step;
-    }
-}
-
-/// Crisp Snipping-Tool-style dotted selection rectangle in luminous glowing mint-green.
-fn draw_glowing_dotted_rect(p: &egui::Painter, r: Rect, elapsed_s: f32) {
-    let phase = elapsed_s * 16.0;
-    let tl = pos2(r.min.x.round() + 0.5, r.min.y.round() + 0.5);
-    let tr = pos2(r.max.x.round() + 0.5, r.min.y.round() + 0.5);
-    let br = pos2(r.max.x.round() + 0.5, r.max.y.round() + 0.5);
-    let bl = pos2(r.min.x.round() + 0.5, r.max.y.round() + 0.5);
-
-    draw_glowing_dotted_edge(p, tl, tr, phase);
-    draw_glowing_dotted_edge(p, tr, br, phase);
-    draw_glowing_dotted_edge(p, br, bl, phase);
-    draw_glowing_dotted_edge(p, bl, tl, phase);
 }
 
 fn draw_size_badge(

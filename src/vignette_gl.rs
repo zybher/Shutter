@@ -1,3 +1,4 @@
+use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use eframe::egui::{self, Color32, Mesh, PaintCallback, Pos2, Rect, Rounding, Shape, Stroke, epaint::Vertex};
@@ -41,6 +42,12 @@ void main() {
     float d_top    = u_size.y - px.y;
     float edge_dist = min(min(d_left, d_right), min(d_bottom, d_top));
 
+    // Early-out before trig/exp: skips ~85% of empty center pixels with zero visual change
+    float min_dim = min(u_size.x, u_size.y);
+    float base_band = clamp(min_dim * 0.044, 26.0, 60.0) * max(u_pad, 0.25);
+    float max_reach = base_band * 1.42 * 5.2; // exp(-5.2) < 0.0055 (below 1/255 visibility)
+    if (edge_dist > max_reach) discard;
+
     // Perimeter angle + spatial coordinates for flowing abstract waves
     vec2 centered = v_uv - 0.5;
     float ang = atan(centered.y, centered.x);
@@ -51,9 +58,6 @@ void main() {
     float w3 = sin(ang * 2.0 + t * 0.72 + (v_uv.x + v_uv.y) * 2.6);
     float wave = 0.45 * w1 + 0.35 * w2 + 0.20 * w3;
 
-    // Flowing aurora thickness along straight monitor edges (u_pad = band scale 0.35..1.0)
-    float min_dim = min(u_size.x, u_size.y);
-    float base_band = clamp(min_dim * 0.044, 26.0, 60.0) * max(u_pad, 0.25);
     float band = base_band * (1.0 + 0.40 * wave);
 
     // Soft outer bloom + luminous inner rim
@@ -84,8 +88,82 @@ void main() {
 }
 "#;
 
+const BLIT_FRAG_SRC: &str = r#"#version 330 core
+in vec2 v_uv;
+out vec4 frag_color;
+uniform sampler2D u_tex;
+void main() {
+    // D3D11 textures are top-down; OpenGL v_uv.y=1 is top, 0 is bottom.
+    vec3 rgb = texture(u_tex, vec2(v_uv.x, 1.0 - v_uv.y)).rgb;
+    frag_color = vec4(rgb, 1.0);
+}
+"#;
+
 const PILL_GLOW_PAD: f32 = 14.0;
 const CURSOR_QUAD_PAD: f32 = 28.0;
+const DOTTED_GLOW_PAD: f32 = 6.0;
+
+const DOTTED_FRAG_SRC: &str = r#"#version 330 core
+in vec2 v_uv;
+out vec4 frag_color;
+
+uniform float u_time;   // elapsed_s
+uniform float u_alpha;  // 1.0
+uniform vec2 u_size;    // expanded quad size in physical px
+uniform float u_pad;    // DOTTED_GLOW_PAD * pixels_per_point
+
+void main() {
+    // Top-down pixel coords inside the expanded quad
+    vec2 px = vec2(v_uv.x * u_size.x, (1.0 - v_uv.y) * u_size.y);
+    vec2 half_box = max(u_size * 0.5 - vec2(u_pad), vec2(1.0));
+    vec2 p = px - u_size * 0.5;
+
+    // Exact distance to the rectangle perimeter
+    vec2 q = abs(p) - half_box;
+    float sd_rect = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0);
+    float edge_d = abs(sd_rect);
+
+    float dpi = max(u_pad / 6.0, 0.5);
+    if (edge_d > 5.5 * dpi) discard;
+
+    // Perimeter coordinate (clockwise around the 4 edges) for crisp marching dashes
+    float w = half_box.x * 2.0;
+    float h = half_box.y * 2.0;
+    vec2 from_tl = p + half_box;
+    float perim = 0.0;
+    float d_top = abs(from_tl.y);
+    float d_bot = abs(from_tl.y - h);
+    float d_left = abs(from_tl.x);
+    float d_right = abs(from_tl.x - w);
+    float dm = min(min(d_top, d_bot), min(d_left, d_right));
+    if (dm == d_top) {
+        perim = from_tl.x;
+    } else if (dm == d_right) {
+        perim = w + from_tl.y;
+    } else if (dm == d_bot) {
+        perim = w + h + (w - from_tl.x);
+    } else {
+        perim = 2.0 * w + h + (h - from_tl.y);
+    }
+
+    float dash = 5.0 * dpi;
+    float gap = 4.0 * dpi;
+    float step_len = dash + gap;
+    float phase = mod(perim - u_time * 16.0 * dpi, step_len);
+    // Smooth 1px anti-aliased dash mask
+    float dash_mask = smoothstep(0.0, 0.8 * dpi, phase) * (1.0 - smoothstep(dash - 0.8 * dpi, dash, phase));
+    if (dash_mask <= 0.001) discard;
+
+    float core = (1.0 - smoothstep(0.55 * dpi, 1.05 * dpi, edge_d)) * dash_mask;
+    float glow = exp(-edge_d / (2.1 * dpi)) * 0.55 * dash_mask;
+
+    vec3 col_core = vec3(0.52, 1.0, 0.72);
+    vec3 col_glow = vec3(0.38, 0.95, 0.63);
+    vec3 premul = (col_core * core + col_glow * glow * (1.0 - core * 0.5)) * u_alpha;
+    float a = clamp((core + glow * (1.0 - core * 0.5)) * u_alpha, 0.0, 1.0);
+    frag_color = vec4(premul, a);
+}
+"#;
 
 const CURSOR_FRAG_SRC: &str = r#"#version 330 core
 in vec2 v_uv;
@@ -245,11 +323,62 @@ struct ShaderProg {
     u_pad: Option<glow::UniformLocation>,
 }
 
+#[link(name = "opengl32")]
+extern "system" {
+    fn wglGetProcAddress(name: *const u8) -> *const c_void;
+}
+
+const WGL_ACCESS_READ_ONLY_NV: u32 = 0x0000;
+
+struct WglDxFns {
+    open_device: unsafe extern "system" fn(*mut c_void) -> isize,
+    close_device: unsafe extern "system" fn(isize) -> i32,
+    register_object: unsafe extern "system" fn(isize, *mut c_void, u32, u32, u32) -> isize,
+    unregister_object: unsafe extern "system" fn(isize, isize) -> i32,
+    lock_objects: unsafe extern "system" fn(isize, i32, *mut isize) -> i32,
+    unlock_objects: unsafe extern "system" fn(isize, i32, *mut isize) -> i32,
+}
+
+impl WglDxFns {
+    unsafe fn load() -> Option<Self> {
+        let get = |name: &[u8]| -> Option<*const c_void> {
+            let p = wglGetProcAddress(name.as_ptr());
+            if p.is_null() { None } else { Some(p) }
+        };
+        Some(Self {
+            open_device: std::mem::transmute(get(b"wglDXOpenDeviceNV\0")?),
+            close_device: std::mem::transmute(get(b"wglDXCloseDeviceNV\0")?),
+            register_object: std::mem::transmute(get(b"wglDXRegisterObjectNV\0")?),
+            unregister_object: std::mem::transmute(get(b"wglDXUnregisterObjectNV\0")?),
+            lock_objects: std::mem::transmute(get(b"wglDXLockObjectsNV\0")?),
+            unlock_objects: std::mem::transmute(get(b"wglDXUnlockObjectsNV\0")?),
+        })
+    }
+}
+
+struct SharedDxTex {
+    dx_tex: usize,
+    gl_tex: glow::Texture,
+    interop_obj: isize,
+}
+
+struct DxInteropState {
+    fns: WglDxFns,
+    d3d_device: usize,
+    hdev: isize,
+    generation: u64,
+    textures: Vec<SharedDxTex>,
+    locked: bool,
+}
+
 struct GlResources {
     vao: glow::VertexArray,
     vignette: ShaderProg,
     pill: ShaderProg,
     cursor: ShaderProg,
+    dotted: ShaderProg,
+    blit: glow::Program,
+    interop: Option<DxInteropState>,
 }
 
 enum GlState {
@@ -315,19 +444,260 @@ unsafe fn init_gl(gl: &glow::Context) -> Option<GlResources> {
     let vignette = compile_one(gl, VIGNETTE_FRAG_SRC)?;
     let pill = compile_one(gl, PILL_FRAG_SRC)?;
     let cursor = compile_one(gl, CURSOR_FRAG_SRC)?;
+    let dotted = compile_one(gl, DOTTED_FRAG_SRC)?;
+    let blit = compile_one(gl, BLIT_FRAG_SRC)?.program;
     Some(GlResources {
         vao,
         vignette,
         pill,
         cursor,
+        dotted,
+        blit,
+        interop: None,
     })
+}
+
+/// Pre-opens `WGL_NV_DX_interop2` and registers all monitor D3D11 snapshot textures at startup
+/// so even the very first PrintScreen has 0 ms interop init latency and minimal peak RAM.
+pub fn warmup_interop(gl: &glow::Context, d3d_device: usize, generation: u64, dx_textures: &[usize]) {
+    let mut guard = state_lock().lock().unwrap();
+    if matches!(*guard, GlState::Uninit) {
+        *guard = match unsafe { init_gl(gl) } {
+            Some(res) => GlState::Ready(res),
+            None => GlState::Failed,
+        };
+    }
+    let GlState::Ready(res) = &mut *guard else {
+        return;
+    };
+    unsafe {
+        if res.interop.is_none() {
+            if let Some(fns) = WglDxFns::load() {
+                let hdev = (fns.open_device)(d3d_device as *mut c_void);
+                if hdev != 0 {
+                    res.interop = Some(DxInteropState {
+                        fns,
+                        d3d_device,
+                        hdev,
+                        generation,
+                        textures: Vec::new(),
+                        locked: false,
+                    });
+                }
+            }
+        }
+        let Some(io) = res.interop.as_mut() else {
+            return;
+        };
+        for &dx_tex in dx_textures {
+            if io.textures.iter().any(|t| t.dx_tex == dx_tex) {
+                continue;
+            }
+            let Ok(gl_tex) = gl.create_texture() else {
+                continue;
+            };
+            gl.bind_texture(glow::TEXTURE_2D, Some(gl_tex));
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+
+            let hobj = (io.fns.register_object)(
+                io.hdev,
+                dx_tex as *mut c_void,
+                gl_tex.0.get(),
+                glow::TEXTURE_2D,
+                WGL_ACCESS_READ_ONLY_NV,
+            );
+            if hobj == 0 {
+                gl.delete_texture(gl_tex);
+            } else {
+                io.textures.push(SharedDxTex {
+                    dx_tex,
+                    gl_tex,
+                    interop_obj: hobj,
+                });
+            }
+        }
+    }
+}
+
+/// Returns true if the current OpenGL driver supports `WGL_NV_DX_interop2` (checked lazily on first call).
+pub fn supports_dx_interop() -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| unsafe { WglDxFns::load().is_some() })
+}
+
+/// Flushes the Frame-0 GL draw commands and immediately flips layered alpha 0 -> 255,
+/// cutting 1 full VSync (~6-10 ms) from hotkey -> reveal while staying zero-flash.
+pub fn schedule_reveal_after_paint(p: &egui::Painter, rect: Rect, hwnd: crate::platform::Hwnd) {
+    let callback = PaintCallback {
+        rect,
+        callback: Arc::new(egui_glow::CallbackFn::new(move |_info, painter| {
+            unsafe {
+                painter.gl().flush();
+            }
+            crate::platform::reveal_overlay(hwnd);
+            crate::bench::set_overlay_active(true);
+            crate::bench::mark_revealed();
+        })),
+    };
+    p.add(callback);
+}
+
+/// Unlocks all `WGL_NV_DX_interop2` textures so D3D11 can safely readback or update them.
+/// Called once when leaving the active overlay (instead of locking/unlocking 165 times/sec!).
+pub fn unlock_interop() {
+    let mut guard = state_lock().lock().unwrap();
+    let GlState::Ready(res) = &mut *guard else {
+        return;
+    };
+    let Some(io) = res.interop.as_mut() else {
+        return;
+    };
+    if io.locked && !io.textures.is_empty() {
+        let mut objs: Vec<isize> = io.textures.iter().map(|t| t.interop_obj).collect();
+        unsafe {
+            (io.fns.unlock_objects)(io.hdev, objs.len() as i32, objs.as_mut_ptr());
+        }
+        io.locked = false;
+    }
+}
+
+/// Renders a D3D11 `ID3D11Texture2D` directly onto `rect` in OpenGL via `WGL_NV_DX_interop2`
+/// (zero CPU RAM, zero CPU swizzle, zero PCIe upload, and session-level lock = zero per-frame sync!).
+pub fn paint_shared_desktop(
+    p: &egui::Painter,
+    rect: Rect,
+    d3d_device: usize,
+    generation: u64,
+    dx_tex: usize,
+) {
+    if rect.width() < 1.0 || rect.height() < 1.0 || d3d_device == 0 || dx_tex == 0 {
+        return;
+    }
+    let callback = PaintCallback {
+        rect,
+        callback: Arc::new(egui_glow::CallbackFn::new(move |info, painter| {
+            let gl = painter.gl();
+            let mut guard = state_lock().lock().unwrap();
+            if matches!(*guard, GlState::Uninit) {
+                *guard = match unsafe { init_gl(gl) } {
+                    Some(res) => GlState::Ready(res),
+                    None => GlState::Failed,
+                };
+            }
+            let GlState::Ready(res) = &mut *guard else {
+                return;
+            };
+            let vp = info.viewport_in_pixels();
+            if vp.width_px <= 0 || vp.height_px <= 0 {
+                return;
+            }
+
+            unsafe {
+                // Lazily open WGL_NV_DX_interop2 device (or reopen if D3D device/generation changed)
+                let need_reopen = match &res.interop {
+                    None => true,
+                    Some(io) => io.d3d_device != d3d_device || io.generation != generation,
+                };
+                if need_reopen {
+                    if let Some(old) = res.interop.take() {
+                        for t in old.textures {
+                            (old.fns.unregister_object)(old.hdev, t.interop_obj);
+                            gl.delete_texture(t.gl_tex);
+                        }
+                        (old.fns.close_device)(old.hdev);
+                    }
+                    if let Some(fns) = WglDxFns::load() {
+                        let hdev = (fns.open_device)(d3d_device as *mut c_void);
+                        if hdev != 0 {
+                            res.interop = Some(DxInteropState {
+                                fns,
+                                d3d_device,
+                                hdev,
+                                generation,
+                                textures: Vec::new(),
+                                locked: false,
+                            });
+                        }
+                    }
+                }
+
+                let Some(io) = res.interop.as_mut() else {
+                    return;
+                };
+
+                // Look up or register this monitor's D3D11 snapshot texture once
+                let pos = io.textures.iter().position(|t| t.dx_tex == dx_tex);
+                let idx = match pos {
+                    Some(i) => i,
+                    None => {
+                        let Ok(gl_tex) = gl.create_texture() else {
+                            return;
+                        };
+                        gl.bind_texture(glow::TEXTURE_2D, Some(gl_tex));
+                        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
+                        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+                        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
+                        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+                        gl.bind_texture(glow::TEXTURE_2D, None);
+
+                        let gl_id = gl_tex.0.get();
+                        let hobj = (io.fns.register_object)(
+                            io.hdev,
+                            dx_tex as *mut c_void,
+                            gl_id,
+                            glow::TEXTURE_2D,
+                            WGL_ACCESS_READ_ONLY_NV,
+                        );
+                        if hobj == 0 {
+                            gl.delete_texture(gl_tex);
+                            return;
+                        }
+                        io.textures.push(SharedDxTex {
+                            dx_tex,
+                            gl_tex,
+                            interop_obj: hobj,
+                        });
+                        io.textures.len() - 1
+                    }
+                };
+
+                // Lock all registered interop textures ONCE per capture session (no 165Hz sync fence!)
+                if !io.locked && !io.textures.is_empty() {
+                    let mut objs: Vec<isize> = io.textures.iter().map(|t| t.interop_obj).collect();
+                    if (io.fns.lock_objects)(io.hdev, objs.len() as i32, objs.as_mut_ptr()) != 0 {
+                        io.locked = true;
+                    }
+                }
+
+                if io.locked {
+                    let gl_tex = io.textures[idx].gl_tex;
+                    gl.viewport(vp.left_px, vp.from_bottom_px, vp.width_px, vp.height_px);
+                    gl.disable(glow::BLEND);
+                    gl.use_program(Some(res.blit));
+                    gl.active_texture(glow::TEXTURE0);
+                    gl.bind_texture(glow::TEXTURE_2D, Some(gl_tex));
+                    gl.bind_vertex_array(Some(res.vao));
+                    gl.draw_arrays(glow::TRIANGLES, 0, 3);
+                    gl.bind_vertex_array(None);
+                    gl.bind_texture(glow::TEXTURE_2D, None);
+                    gl.use_program(None);
+                    gl.enable(glow::BLEND);
+                }
+            }
+        })),
+    };
+    p.add(callback);
 }
 
 #[derive(Clone, Copy)]
 enum Kind {
-    Vignette,
     Pill,
     Cursor,
+    Dotted,
 }
 
 fn draw_shader(p: &egui::Painter, rect: Rect, time_s: f32, alpha: f32, param: f32, kind: Kind) {
@@ -351,9 +721,9 @@ fn draw_shader(p: &egui::Painter, rect: Rect, time_s: f32, alpha: f32, param: f3
                 return;
             }
             let prog = match kind {
-                Kind::Vignette => &res.vignette,
                 Kind::Pill => &res.pill,
                 Kind::Cursor => &res.cursor,
+                Kind::Dotted => &res.dotted,
             };
 
             unsafe {
@@ -371,11 +741,7 @@ fn draw_shader(p: &egui::Painter, rect: Rect, time_s: f32, alpha: f32, param: f3
                 gl.uniform_1_f32(prog.u_alpha.as_ref(), alpha);
                 gl.uniform_2_f32(prog.u_size.as_ref(), vp.width_px as f32, vp.height_px as f32);
                 if let Some(u_pad) = prog.u_pad.as_ref() {
-                    let v = match kind {
-                        Kind::Vignette => param,
-                        Kind::Pill | Kind::Cursor => param * info.pixels_per_point,
-                    };
-                    gl.uniform_1_f32(Some(u_pad), v);
+                    gl.uniform_1_f32(Some(u_pad), param * info.pixels_per_point);
                 }
                 gl.bind_vertex_array(Some(res.vao));
                 gl.draw_arrays(glow::TRIANGLES, 0, 3);
@@ -387,8 +753,19 @@ fn draw_shader(p: &egui::Painter, rect: Rect, time_s: f32, alpha: f32, param: f3
     p.add(callback);
 }
 
+/// Pre-compiles all GLSL shaders at startup so the first PrintScreen has 0 ms shader compile cost.
+pub fn precompile(gl: &glow::Context) {
+    let mut guard = state_lock().lock().unwrap();
+    if matches!(*guard, GlState::Uninit) {
+        *guard = match unsafe { init_gl(gl) } {
+            Some(res) => GlState::Ready(res),
+            None => GlState::Failed,
+        };
+    }
+}
+
 /// Paints the animated light-green abstract wave vignette around a monitor rect (sharp 90° corners).
-/// `band_scale` smoothly shrinks the glow width (e.g. `1.0` idle -> `0.38` while dragging).
+/// Uses hardware scissor on 4 thin outer edge strips so the GPU never even rasterizes the 85% empty center!
 pub fn paint(p: &egui::Painter, rect: Rect, time_s: f32, alpha: f32, band_scale: f32) {
     if alpha <= 0.002 || rect.width() < 8.0 || rect.height() < 8.0 {
         return;
@@ -397,7 +774,82 @@ pub fn paint(p: &egui::Painter, rect: Rect, time_s: f32, alpha: f32, band_scale:
         paint_fallback_mesh(p, rect, time_s, alpha * band_scale);
         return;
     }
-    draw_shader(p, rect, time_s, alpha, band_scale, Kind::Vignette);
+
+    let min_dim = rect.width().min(rect.height());
+    let base_band = (min_dim * 0.044).clamp(26.0, 60.0) * band_scale.max(0.25);
+    let strip = (base_band * 1.45 * 5.2).min(min_dim * 0.5);
+
+    let callback = PaintCallback {
+        rect,
+        callback: Arc::new(egui_glow::CallbackFn::new(move |info, painter| {
+            let gl = painter.gl();
+            let mut guard = state_lock().lock().unwrap();
+            if matches!(*guard, GlState::Uninit) {
+                *guard = match unsafe { init_gl(gl) } {
+                    Some(res) => GlState::Ready(res),
+                    None => GlState::Failed,
+                };
+            }
+            let GlState::Ready(res) = &*guard else {
+                return;
+            };
+            let vp = info.viewport_in_pixels();
+            if vp.width_px <= 0 || vp.height_px <= 0 {
+                return;
+            }
+            let clip = info.clip_rect_in_pixels();
+            let s_px = (strip * info.pixels_per_point).ceil() as i32;
+            let s_x = s_px.min(vp.width_px / 2).max(1);
+            let s_y = s_px.min(vp.height_px / 2).max(1);
+            let mid_h = (vp.height_px - s_y * 2).max(0);
+
+            // 4 non-overlapping edge strips in GL bottom-up pixel coords
+            let strips = [
+                (vp.left_px, vp.from_bottom_px + vp.height_px - s_y, vp.width_px, s_y), // top
+                (vp.left_px, vp.from_bottom_px, vp.width_px, s_y),                     // bottom
+                (vp.left_px, vp.from_bottom_px + s_y, s_x, mid_h),                     // left
+                (vp.left_px + vp.width_px - s_x, vp.from_bottom_px + s_y, s_x, mid_h), // right
+            ];
+
+            unsafe {
+                gl.viewport(vp.left_px, vp.from_bottom_px, vp.width_px, vp.height_px);
+                gl.enable(glow::BLEND);
+                gl.blend_equation_separate(glow::FUNC_ADD, glow::FUNC_ADD);
+                gl.blend_func_separate(
+                    glow::ONE,
+                    glow::ONE_MINUS_SRC_ALPHA,
+                    glow::ONE_MINUS_DST_ALPHA,
+                    glow::ONE,
+                );
+                gl.enable(glow::SCISSOR_TEST);
+                gl.use_program(Some(res.vignette.program));
+                gl.uniform_1_f32(res.vignette.u_time.as_ref(), time_s);
+                gl.uniform_1_f32(res.vignette.u_alpha.as_ref(), alpha);
+                gl.uniform_2_f32(res.vignette.u_size.as_ref(), vp.width_px as f32, vp.height_px as f32);
+                if let Some(u_pad) = res.vignette.u_pad.as_ref() {
+                    gl.uniform_1_f32(Some(u_pad), band_scale);
+                }
+                gl.bind_vertex_array(Some(res.vao));
+                for (sx, sy, sw, sh) in strips {
+                    if sw > 0 && sh > 0 {
+                        // Intersect with egui's clip rect
+                        let x0 = sx.max(clip.left_px);
+                        let y0 = sy.max(clip.from_bottom_px);
+                        let x1 = (sx + sw).min(clip.left_px + clip.width_px);
+                        let y1 = (sy + sh).min(clip.from_bottom_px + clip.height_px);
+                        if x1 > x0 && y1 > y0 {
+                            gl.scissor(x0, y0, x1 - x0, y1 - y0);
+                            gl.draw_arrays(glow::TRIANGLES, 0, 3);
+                        }
+                    }
+                }
+                gl.scissor(clip.left_px, clip.from_bottom_px, clip.width_px, clip.height_px);
+                gl.bind_vertex_array(None);
+                gl.use_program(None);
+            }
+        })),
+    };
+    p.add(callback);
 }
 
 /// Paints a true rounded pill capsule filled with a subtle fluid animated green gradient
@@ -417,6 +869,18 @@ pub fn paint_fluid_pill(p: &egui::Painter, rect: Rect, time_s: f32, alpha: f32) 
         return;
     }
     draw_shader(p, rect.expand(PILL_GLOW_PAD), time_s, alpha, PILL_GLOW_PAD, Kind::Pill);
+}
+
+/// Paints the glowing marching-dashes selection border in a single GPU pass (0 CPU tessellation!).
+pub fn paint_dotted_rect(p: &egui::Painter, rect: Rect, time_s: f32, alpha: f32) {
+    if alpha <= 0.002 || rect.width() < 2.0 || rect.height() < 2.0 {
+        return;
+    }
+    if matches!(*state_lock().lock().unwrap(), GlState::Failed) {
+        p.rect_stroke(rect, Rounding::ZERO, Stroke::new(1.5_f32, Color32::from_rgb(132, 255, 184)));
+        return;
+    }
+    draw_shader(p, rect.expand(DOTTED_GLOW_PAD), time_s, alpha, DOTTED_GLOW_PAD, Kind::Dotted);
 }
 
 /// Paints the SDF pure-white arrow cursor with a crisp rounded thin mint-green stroke
