@@ -88,6 +88,7 @@ impl ShutterApp {
 
     fn hide_immediately(&mut self) {
         self.mode = Mode::Hidden;
+        vignette_gl::unlock_interop();
         platform::set_window_alpha(self.hwnd, 0);
         tray_hook::set_overlay_active(false);
         platform::hide_to_tray(self.hwnd);
@@ -267,6 +268,8 @@ impl eframe::App for ShutterApp {
                                     overlay::selection_pixel_bounds(sel_rect, screen, state.img_w, state.img_h);
                                 match source {
                                     ActiveSource::Gpu(_) => {
+                                        // Release GL interop lock before D3D11 staging readback
+                                        vignette_gl::unlock_interop();
                                         let t_crop = std::time::Instant::now();
                                         if let Some((cw, ch, cropped_bgra)) = dxgi_capture::readback_crop_bgra(
                                             state.vx + x0 as i32,

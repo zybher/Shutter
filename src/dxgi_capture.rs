@@ -152,8 +152,6 @@ struct DupOutput {
     dupl: *mut c_void,
     snapshot: *mut c_void,
     rect: platform::Rect,
-    width: u32,
-    height: u32,
     has_frame: bool,
 }
 
@@ -327,8 +325,6 @@ impl DxgiCapturer {
                     dupl,
                     snapshot,
                     rect: desc.desktop_coordinates,
-                    width: w,
-                    height: h,
                     has_frame: false,
                 });
             }
