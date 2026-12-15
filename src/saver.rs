@@ -7,7 +7,8 @@ use crate::platform;
 struct SaveJob {
     width: u32,
     height: u32,
-    rgba: Vec<u8>,
+    pixels: Vec<u8>,
+    is_bgra: bool,
 }
 
 static SAVER_TX: OnceLock<Sender<SaveJob>> = OnceLock::new();
@@ -18,8 +19,14 @@ fn sender() -> &'static Sender<SaveJob> {
         std::thread::Builder::new()
             .name("shutter-saver".into())
             .spawn(move || {
-                while let Ok(job) = rx.recv() {
-                    let _ = save_png_atomic(job.width, job.height, job.rgba);
+                while let Ok(mut job) = rx.recv() {
+                    if job.is_bgra {
+                        for px in job.pixels.chunks_exact_mut(4) {
+                            px.swap(0, 2);
+                            px[3] = 255;
+                        }
+                    }
+                    let _ = save_png_atomic(job.width, job.height, job.pixels);
                 }
             })
             .expect("spawn saver thread");
@@ -28,9 +35,23 @@ fn sender() -> &'static Sender<SaveJob> {
 }
 
 /// Queues an RGBA8 screenshot to be saved as a PNG on a background worker thread.
-/// Returns immediately so the overlay can hide in <1 ms.
 pub fn save_async(width: u32, height: u32, rgba: Vec<u8>) {
-    let _ = sender().send(SaveJob { width, height, rgba });
+    let _ = sender().send(SaveJob {
+        width,
+        height,
+        pixels: rgba,
+        is_bgra: false,
+    });
+}
+
+/// Queues a BGRA8 screenshot (swizzles on the background worker so UI thread pays 0 ms).
+pub fn save_bgra_async(width: u32, height: u32, bgra: Vec<u8>) {
+    let _ = sender().send(SaveJob {
+        width,
+        height,
+        pixels: bgra,
+        is_bgra: true,
+    });
 }
 
 fn next_screenshot_path() -> PathBuf {

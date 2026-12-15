@@ -5,10 +5,16 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::OnceLock;
 
 use crate::capture::{self, CapturedDesktop};
+use crate::dxgi_capture::{self, DxgiCaptureResult};
 use crate::platform::{self, Hwnd, Point};
+use crate::vignette_gl;
 
 pub enum AppEvent {
-    Captured {
+    CapturedGpu {
+        frame: DxgiCaptureResult,
+        cursor: (i32, i32),
+    },
+    CapturedCpu {
         desktop: CapturedDesktop,
         monitors: Vec<platform::Rect>,
         cursor: (i32, i32),
@@ -229,16 +235,34 @@ fn trigger_capture_now() {
     if OVERLAY_ACTIVE.swap(true, Ordering::AcqRel) {
         return;
     }
+    let cursor = platform::cursor_pos();
+
+    // Zero-copy DXGI Desktop Duplication + WGL_NV_DX_interop2 path (~1 ms, 0 MB CPU RAM)
+    if vignette_gl::supports_dx_interop() {
+        if let Some(frame) = dxgi_capture::capture_gpu() {
+            let (vx, vy, vw, vh) = (frame.vx, frame.vy, frame.width as i32, frame.height as i32);
+            if let Some(tx) = EVENT_TX.get() {
+                let _ = tx.send(AppEvent::CapturedGpu { frame, cursor });
+            }
+            let overlay = OVERLAY_HWND.load(Ordering::Relaxed);
+            if overlay != 0 {
+                platform::prepare_overlay_hidden(overlay, vx, vy, vw, vh);
+            }
+            wake_ui();
+            return;
+        }
+    }
+
+    // Fallback: GDI BitBlt path
     let Some(desktop) = capture::capture_virtual_screen() else {
         OVERLAY_ACTIVE.store(false, Ordering::Release);
         return;
     };
     let monitors = platform::monitor_rects();
-    let cursor = platform::cursor_pos();
     let (vx, vy, vw, vh) = (desktop.vx, desktop.vy, desktop.width as i32, desktop.height as i32);
 
     if let Some(tx) = EVENT_TX.get() {
-        let _ = tx.send(AppEvent::Captured {
+        let _ = tx.send(AppEvent::CapturedCpu {
             desktop,
             monitors,
             cursor,
@@ -422,6 +446,7 @@ pub fn spawn(tx: Sender<AppEvent>, ctx: egui::Context) {
     std::thread::Builder::new()
         .name("shutter-capture".into())
         .spawn(move || {
+            dxgi_capture::warmup();
             while let Ok(delay_ms) = cap_rx.recv() {
                 if delay_ms > 0 {
                     std::thread::sleep(std::time::Duration::from_millis(delay_ms));

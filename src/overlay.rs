@@ -3,9 +3,15 @@ use eframe::egui::{
 };
 
 use crate::anim;
+use crate::dxgi_capture::DxgiCaptureResult;
 use crate::platform;
 use crate::theme;
 use crate::vignette_gl;
+
+pub enum DesktopBg<'a> {
+    Gpu(&'a DxgiCaptureResult),
+    Cpu(&'a egui::TextureHandle),
+}
 
 pub enum Act {
     Commit(Rect),
@@ -52,7 +58,7 @@ impl OverlayState {
 pub fn draw(
     ctx: &egui::Context,
     ui: &mut egui::Ui,
-    tex: &egui::TextureHandle,
+    bg: DesktopBg<'_>,
     st: &mut OverlayState,
     show_stats: bool,
     now: f64,
@@ -133,13 +139,23 @@ pub fn draw(
 
     let p = ui.painter();
 
-    // 1. Frozen multi-monitor desktop texture
-    p.image(
-        tex.id(),
-        screen,
-        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-        Color32::WHITE,
-    );
+    // 1. Frozen multi-monitor desktop background (zero-copy GPU shared textures or CPU fallback)
+    match bg {
+        DesktopBg::Gpu(frame) => {
+            for mon in &frame.monitors {
+                let mon_rect = map_monitor(mon.rect, st, screen);
+                vignette_gl::paint_shared_desktop(p, mon_rect, frame.d3d_device, frame.generation, mon.dx_tex);
+            }
+        }
+        DesktopBg::Cpu(tex) => {
+            p.image(
+                tex.id(),
+                screen,
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+    }
 
     // 2. Dim veil with clean 4-rect cutout around the active selection
     let active_sel = st.selection_rect(shift_held).map(|r| r.intersect(screen));

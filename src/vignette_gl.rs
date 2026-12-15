@@ -1,3 +1,4 @@
+use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use eframe::egui::{self, Color32, Mesh, PaintCallback, Pos2, Rect, Rounding, Shape, Stroke, epaint::Vertex};
@@ -84,6 +85,17 @@ void main() {
     alpha = clamp(alpha + dither, 0.0, 1.0);
 
     frag_color = vec4(col * alpha, alpha);
+}
+"#;
+
+const BLIT_FRAG_SRC: &str = r#"#version 330 core
+in vec2 v_uv;
+out vec4 frag_color;
+uniform sampler2D u_tex;
+void main() {
+    // D3D11 textures are top-down; OpenGL v_uv.y=1 is top, 0 is bottom.
+    vec3 rgb = texture(u_tex, vec2(v_uv.x, 1.0 - v_uv.y)).rgb;
+    frag_color = vec4(rgb, 1.0);
 }
 "#;
 
@@ -248,11 +260,60 @@ struct ShaderProg {
     u_pad: Option<glow::UniformLocation>,
 }
 
+#[link(name = "opengl32")]
+extern "system" {
+    fn wglGetProcAddress(name: *const u8) -> *const c_void;
+}
+
+const WGL_ACCESS_READ_ONLY_NV: u32 = 0x0000;
+
+struct WglDxFns {
+    open_device: unsafe extern "system" fn(*mut c_void) -> isize,
+    close_device: unsafe extern "system" fn(isize) -> i32,
+    register_object: unsafe extern "system" fn(isize, *mut c_void, u32, u32, u32) -> isize,
+    unregister_object: unsafe extern "system" fn(isize, isize) -> i32,
+    lock_objects: unsafe extern "system" fn(isize, i32, *mut isize) -> i32,
+    unlock_objects: unsafe extern "system" fn(isize, i32, *mut isize) -> i32,
+}
+
+impl WglDxFns {
+    unsafe fn load() -> Option<Self> {
+        let get = |name: &[u8]| -> Option<*const c_void> {
+            let p = wglGetProcAddress(name.as_ptr());
+            if p.is_null() { None } else { Some(p) }
+        };
+        Some(Self {
+            open_device: std::mem::transmute(get(b"wglDXOpenDeviceNV\0")?),
+            close_device: std::mem::transmute(get(b"wglDXCloseDeviceNV\0")?),
+            register_object: std::mem::transmute(get(b"wglDXRegisterObjectNV\0")?),
+            unregister_object: std::mem::transmute(get(b"wglDXUnregisterObjectNV\0")?),
+            lock_objects: std::mem::transmute(get(b"wglDXLockObjectsNV\0")?),
+            unlock_objects: std::mem::transmute(get(b"wglDXUnlockObjectsNV\0")?),
+        })
+    }
+}
+
+struct SharedDxTex {
+    dx_tex: usize,
+    gl_tex: glow::Texture,
+    interop_obj: isize,
+}
+
+struct DxInteropState {
+    fns: WglDxFns,
+    d3d_device: usize,
+    hdev: isize,
+    generation: u64,
+    textures: Vec<SharedDxTex>,
+}
+
 struct GlResources {
     vao: glow::VertexArray,
     vignette: ShaderProg,
     pill: ShaderProg,
     cursor: ShaderProg,
+    blit: glow::Program,
+    interop: Option<DxInteropState>,
 }
 
 enum GlState {
@@ -318,12 +379,142 @@ unsafe fn init_gl(gl: &glow::Context) -> Option<GlResources> {
     let vignette = compile_one(gl, VIGNETTE_FRAG_SRC)?;
     let pill = compile_one(gl, PILL_FRAG_SRC)?;
     let cursor = compile_one(gl, CURSOR_FRAG_SRC)?;
+    let blit = compile_one(gl, BLIT_FRAG_SRC)?.program;
     Some(GlResources {
         vao,
         vignette,
         pill,
         cursor,
+        blit,
+        interop: None,
     })
+}
+
+/// Returns true if the current OpenGL driver supports `WGL_NV_DX_interop2` (checked lazily on first call).
+pub fn supports_dx_interop() -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| unsafe { WglDxFns::load().is_some() })
+}
+
+/// Renders a D3D11 `ID3D11Texture2D` directly onto `rect` in OpenGL via `WGL_NV_DX_interop2`
+/// (zero CPU RAM, zero CPU swizzle, zero PCIe texture upload!).
+pub fn paint_shared_desktop(
+    p: &egui::Painter,
+    rect: Rect,
+    d3d_device: usize,
+    generation: u64,
+    dx_tex: usize,
+) {
+    if rect.width() < 1.0 || rect.height() < 1.0 || d3d_device == 0 || dx_tex == 0 {
+        return;
+    }
+    let callback = PaintCallback {
+        rect,
+        callback: Arc::new(egui_glow::CallbackFn::new(move |info, painter| {
+            let gl = painter.gl();
+            let mut guard = state_lock().lock().unwrap();
+            if matches!(*guard, GlState::Uninit) {
+                *guard = match unsafe { init_gl(gl) } {
+                    Some(res) => GlState::Ready(res),
+                    None => GlState::Failed,
+                };
+            }
+            let GlState::Ready(res) = &mut *guard else {
+                return;
+            };
+            let vp = info.viewport_in_pixels();
+            if vp.width_px <= 0 || vp.height_px <= 0 {
+                return;
+            }
+
+            unsafe {
+                // Lazily open WGL_NV_DX_interop2 device (or reopen if D3D device/generation changed)
+                let need_reopen = match &res.interop {
+                    None => true,
+                    Some(io) => io.d3d_device != d3d_device || io.generation != generation,
+                };
+                if need_reopen {
+                    if let Some(old) = res.interop.take() {
+                        for t in old.textures {
+                            (old.fns.unregister_object)(old.hdev, t.interop_obj);
+                            gl.delete_texture(t.gl_tex);
+                        }
+                        (old.fns.close_device)(old.hdev);
+                    }
+                    if let Some(fns) = WglDxFns::load() {
+                        let hdev = (fns.open_device)(d3d_device as *mut c_void);
+                        if hdev != 0 {
+                            res.interop = Some(DxInteropState {
+                                fns,
+                                d3d_device,
+                                hdev,
+                                generation,
+                                textures: Vec::new(),
+                            });
+                        }
+                    }
+                }
+
+                let Some(io) = res.interop.as_mut() else {
+                    return;
+                };
+
+                // Look up or register this monitor's D3D11 snapshot texture once
+                let pos = io.textures.iter().position(|t| t.dx_tex == dx_tex);
+                let idx = match pos {
+                    Some(i) => i,
+                    None => {
+                        let Ok(gl_tex) = gl.create_texture() else {
+                            return;
+                        };
+                        gl.bind_texture(glow::TEXTURE_2D, Some(gl_tex));
+                        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
+                        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+                        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
+                        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+                        gl.bind_texture(glow::TEXTURE_2D, None);
+
+                        let gl_id = gl_tex.0.get();
+                        let hobj = (io.fns.register_object)(
+                            io.hdev,
+                            dx_tex as *mut c_void,
+                            gl_id,
+                            glow::TEXTURE_2D,
+                            WGL_ACCESS_READ_ONLY_NV,
+                        );
+                        if hobj == 0 {
+                            gl.delete_texture(gl_tex);
+                            return;
+                        }
+                        io.textures.push(SharedDxTex {
+                            dx_tex,
+                            gl_tex,
+                            interop_obj: hobj,
+                        });
+                        io.textures.len() - 1
+                    }
+                };
+
+                let mut hobj = io.textures[idx].interop_obj;
+                let gl_tex = io.textures[idx].gl_tex;
+                if (io.fns.lock_objects)(io.hdev, 1, &mut hobj) != 0 {
+                    gl.viewport(vp.left_px, vp.from_bottom_px, vp.width_px, vp.height_px);
+                    gl.disable(glow::BLEND);
+                    gl.use_program(Some(res.blit));
+                    gl.active_texture(glow::TEXTURE0);
+                    gl.bind_texture(glow::TEXTURE_2D, Some(gl_tex));
+                    gl.bind_vertex_array(Some(res.vao));
+                    gl.draw_arrays(glow::TRIANGLES, 0, 3);
+                    gl.bind_vertex_array(None);
+                    gl.bind_texture(glow::TEXTURE_2D, None);
+                    gl.use_program(None);
+                    gl.enable(glow::BLEND);
+                    (io.fns.unlock_objects)(io.hdev, 1, &mut hobj);
+                }
+            }
+        })),
+    };
+    p.add(callback);
 }
 
 #[derive(Clone, Copy)]

@@ -4,6 +4,7 @@ mod anim;
 mod bench;
 mod capture;
 mod clipboard;
+mod dxgi_capture;
 mod overlay;
 mod platform;
 mod saver;
@@ -16,16 +17,24 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
 use capture::CapturedDesktop;
-use overlay::{Act, OverlayState};
+use dxgi_capture::DxgiCaptureResult;
+use overlay::{Act, DesktopBg, OverlayState};
 use tray_hook::AppEvent;
 
 const WINDOW_TITLE: &str = "ShutterOverlay";
 
+enum ActiveSource {
+    Gpu(DxgiCaptureResult),
+    Cpu {
+        desktop: CapturedDesktop,
+        tex: egui::TextureHandle,
+    },
+}
+
 enum Mode {
     Hidden,
     Active {
-        desktop: CapturedDesktop,
-        tex: egui::TextureHandle,
+        source: ActiveSource,
         state: OverlayState,
         /// Counts rendered frames while window alpha is 0 so we reveal atomically after frame 1
         /// is already in the swapchain (zero white flash / zero 2nd-monitor jitter).
@@ -47,6 +56,7 @@ impl ShutterApp {
         setup_fonts_and_style(&cc.egui_ctx);
         if let Some(gl) = &cc.gl {
             vignette_gl::precompile(gl);
+            let _ = vignette_gl::supports_dx_interop();
         }
 
         let (tx, rx) = mpsc::channel();
@@ -132,7 +142,31 @@ impl eframe::App for ShutterApp {
         // Drain events from the global hotkey / tray thread
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
-                AppEvent::Captured {
+                AppEvent::CapturedGpu { frame, cursor } => {
+                    bench::record_upload(0.0);
+                    let monitors = frame.monitors.iter().map(|m| m.rect).collect();
+                    let state = OverlayState {
+                        opened_at: now,
+                        drag_start: None,
+                        drag_current: None,
+                        click_ripple: None,
+                        monitors,
+                        initial_cursor: cursor,
+                        vx: frame.vx,
+                        vy: frame.vy,
+                        img_w: frame.width,
+                        img_h: frame.height,
+                        capture_ms: frame.capture_ms,
+                    };
+                    self.mode = Mode::Active {
+                        source: ActiveSource::Gpu(frame),
+                        state,
+                        frames_drawn: 0,
+                        revealed: false,
+                    };
+                    ctx.request_repaint();
+                }
+                AppEvent::CapturedCpu {
                     desktop,
                     monitors,
                     cursor,
@@ -154,8 +188,7 @@ impl eframe::App for ShutterApp {
                         capture_ms: desktop.capture_ms,
                     };
                     self.mode = Mode::Active {
-                        desktop,
-                        tex,
+                        source: ActiveSource::Cpu { desktop, tex },
                         state,
                         frames_drawn: 0,
                         revealed: false,
@@ -180,11 +213,10 @@ impl eframe::App for ShutterApp {
                 return;
             }
             Mode::Active {
-                tex,
+                source,
                 state,
                 frames_drawn,
                 revealed,
-                ..
             } => {
                 // Atomically flip layered window alpha 0 -> 255 once frame 0 has been presented
                 // by OpenGL, completely eliminating any white rectangle or swapchain jitter.
@@ -199,10 +231,14 @@ impl eframe::App for ShutterApp {
                 }
 
                 let mut acts = Vec::new();
+                let bg = match source {
+                    ActiveSource::Gpu(frame) => DesktopBg::Gpu(frame),
+                    ActiveSource::Cpu { tex, .. } => DesktopBg::Cpu(tex),
+                };
                 egui::CentralPanel::default()
                     .frame(egui::Frame::none())
                     .show(ctx, |ui| {
-                        overlay::draw(ctx, ui, tex, state, self.show_stats, now, &mut acts);
+                        overlay::draw(ctx, ui, bg, state, self.show_stats, now, &mut acts);
                     });
 
                 if !*revealed {
@@ -222,23 +258,53 @@ impl eframe::App for ShutterApp {
                         Act::Commit(sel_rect) => {
                             let t_rel = std::time::Instant::now();
                             let screen = ctx.screen_rect();
-                            if let Mode::Active { desktop, .. } = &self.mode {
+                            if let Mode::Active { source, state, .. } = &self.mode {
                                 let (x0, y0, x1, y1) =
-                                    overlay::selection_pixel_bounds(sel_rect, screen, desktop.width, desktop.height);
-                                let t_crop = std::time::Instant::now();
-                                if let Some((cw, ch, cropped)) =
-                                    capture::crop_rgba(&desktop.rgba, desktop.width, desktop.height, x0, y0, x1, y1)
-                                {
-                                    let crop_ms = t_crop.elapsed().as_secs_f32() * 1000.0;
-                                    let t_clip = std::time::Instant::now();
-                                    clipboard::copy_rgba_to_clipboard(cw, ch, &cropped);
-                                    let clip_ms = t_clip.elapsed().as_secs_f32() * 1000.0;
-                                    bench::record_commit(
-                                        crop_ms,
-                                        clip_ms,
-                                        t_rel.elapsed().as_secs_f32() * 1000.0,
-                                    );
-                                    saver::save_async(cw, ch, cropped);
+                                    overlay::selection_pixel_bounds(sel_rect, screen, state.img_w, state.img_h);
+                                match source {
+                                    ActiveSource::Gpu(_) => {
+                                        let t_crop = std::time::Instant::now();
+                                        if let Some((cw, ch, cropped_bgra)) = dxgi_capture::readback_crop_bgra(
+                                            state.vx + x0 as i32,
+                                            state.vy + y0 as i32,
+                                            state.vx + x1 as i32,
+                                            state.vy + y1 as i32,
+                                        ) {
+                                            let crop_ms = t_crop.elapsed().as_secs_f32() * 1000.0;
+                                            let t_clip = std::time::Instant::now();
+                                            clipboard::copy_bgra_to_clipboard(cw, ch, &cropped_bgra);
+                                            let clip_ms = t_clip.elapsed().as_secs_f32() * 1000.0;
+                                            bench::record_commit(
+                                                crop_ms,
+                                                clip_ms,
+                                                t_rel.elapsed().as_secs_f32() * 1000.0,
+                                            );
+                                            saver::save_bgra_async(cw, ch, cropped_bgra);
+                                        }
+                                    }
+                                    ActiveSource::Cpu { desktop, .. } => {
+                                        let t_crop = std::time::Instant::now();
+                                        if let Some((cw, ch, cropped)) = capture::crop_rgba(
+                                            &desktop.rgba,
+                                            desktop.width,
+                                            desktop.height,
+                                            x0,
+                                            y0,
+                                            x1,
+                                            y1,
+                                        ) {
+                                            let crop_ms = t_crop.elapsed().as_secs_f32() * 1000.0;
+                                            let t_clip = std::time::Instant::now();
+                                            clipboard::copy_rgba_to_clipboard(cw, ch, &cropped);
+                                            let clip_ms = t_clip.elapsed().as_secs_f32() * 1000.0;
+                                            bench::record_commit(
+                                                crop_ms,
+                                                clip_ms,
+                                                t_rel.elapsed().as_secs_f32() * 1000.0,
+                                            );
+                                            saver::save_async(cw, ch, cropped);
+                                        }
+                                    }
                                 }
                             }
                             self.hide_immediately();
