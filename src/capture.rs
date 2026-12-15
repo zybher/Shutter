@@ -77,17 +77,8 @@ pub struct CapturedDesktop {
     pub capture_ms: f32,
 }
 
-/// Captures the entire multi-monitor virtual desktop in physical pixels (without recording bench stats).
-pub fn capture_virtual_screen_raw() -> Option<CapturedDesktop> {
-    capture_virtual_screen_inner(false)
-}
-
 /// Captures the entire multi-monitor virtual desktop in physical pixels.
 pub fn capture_virtual_screen() -> Option<CapturedDesktop> {
-    capture_virtual_screen_inner(true)
-}
-
-fn capture_virtual_screen_inner(record_bench: bool) -> Option<CapturedDesktop> {
     let t0 = Instant::now();
     unsafe {
         let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
@@ -164,9 +155,7 @@ fn capture_virtual_screen_inner(record_bench: bool) -> Option<CapturedDesktop> {
         }
 
         let total_ms = t0.elapsed().as_secs_f32() * 1000.0;
-        if record_bench {
-            crate::bench::record_capture(bitblt_ms, swizzle_ms, total_ms);
-        }
+        crate::bench::record_capture(crate::bench::CaptureBackend::BitBlt, bitblt_ms, swizzle_ms);
 
         Some(CapturedDesktop {
             vx,

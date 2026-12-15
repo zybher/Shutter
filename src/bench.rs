@@ -1,7 +1,10 @@
-//! Opt-in benchmark & telemetry logger (`--bench <label>` / `--bench-auto <label>`).
+//! Opt-in benchmark & telemetry logger (`--bench <label>`).
 //! Zero overhead when disabled (single `AtomicBool` check).
-//! Uses the exact same Windows PDH `\GPU Engine` / `\GPU Process Memory` counters as Purgeon,
-//! `GetProcessTimes` for CPU%, `K32GetProcessMemoryInfo` for RAM, and `Instant` for stage latencies.
+//! Separates telemetry into 3 strict phases:
+//!   - `active`: while the capture overlay is open
+//!   - `cooldown`: 0..10s after the last capture closed (PNG save, hide, PDH tail)
+//!   - `true_idle`: >= 10s after the last capture closed (real all-day idle footprint)
+//! Also logs every frame > 20 ms with exact cause context and breaks down hotkey -> reveal stages.
 
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -20,37 +23,80 @@ pub fn is_enabled() -> bool {
 }
 
 pub fn set_overlay_active(active: bool) {
-    ACTIVE_OVERLAY.store(active, Ordering::Relaxed);
+    let was = ACTIVE_OVERLAY.swap(active, Ordering::Relaxed);
+    if !is_enabled() {
+        return;
+    }
+    let mut d = state().lock().unwrap();
+    if !active && was {
+        d.last_closed_at = Some(Instant::now());
+        d.prev_frame_instant = None;
+    } else if active && !was {
+        d.capture_idx += 1;
+        d.frame_in_capture = 0;
+        d.prev_frame_instant = None;
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum CaptureBackend {
+    Dxgi,
+    BitBlt,
+}
+
+#[derive(Default)]
+struct PhaseSamples {
+    cpu_pct: Vec<f32>,
+    gpu_pct: Vec<f32>,
+    ram_ws_mb: Vec<f32>,
+    vram_ded_mb: Vec<f32>,
+    vram_shared_mb: Vec<f32>,
+}
+
+#[derive(Default)]
+struct TriggerTrace {
+    t_trigger: Option<Instant>,
+    t_worker_start: Option<Instant>,
+    t_capture_done: Option<Instant>,
+    t_prepare_done: Option<Instant>,
+    t_ui_recv: Option<Instant>,
 }
 
 #[derive(Default)]
 struct BenchData {
     label: String,
     log_path: PathBuf,
-    // Per-capture stage timings (ms)
-    bitblt_ms: Vec<f32>,
+    started_at: Option<Instant>,
+    last_closed_at: Option<Instant>,
+    capture_idx: u32,
+    frame_in_capture: u32,
+    prev_frame_instant: Option<Instant>,
+    // Capture backend & stage timings (ms)
+    capture_dxgi_ms: Vec<f32>,
+    capture_bitblt_ms: Vec<f32>,
     swizzle_ms: Vec<f32>,
-    capture_total_ms: Vec<f32>,
     upload_ms: Vec<f32>,
+    // Hotkey -> reveal breakdown (ms)
+    hook_to_worker_ms: Vec<f32>,
+    worker_capture_ms: Vec<f32>,
+    prepare_win_ms: Vec<f32>,
+    win_to_ui_ms: Vec<f32>,
+    ui_to_reveal_ms: Vec<f32>,
     hotkey_to_reveal_ms: Vec<f32>,
+    // Commit timings (ms)
     crop_ms: Vec<f32>,
     clipboard_ms: Vec<f32>,
     release_to_clipboard_ms: Vec<f32>,
     png_save_ms: Vec<f32>,
-    // Frame timings during active overlay
-    frame_ms: Vec<f32>,
-    // Telemetry samples
-    active_cpu_samples: Vec<f32>,
-    active_gpu_samples: Vec<f32>,
-    active_ram_samples: Vec<f32>,
-    active_vram_ded_samples: Vec<f32>,
-    idle_cpu_samples: Vec<f32>,
-    idle_gpu_samples: Vec<f32>,
-    idle_ram_samples: Vec<f32>,
-    // In-flight capture timestamp
-    last_trigger_at: Option<Instant>,
-    // Raw event lines
-    events: Vec<String>,
+    // Frame timings (actual wall-clock between revealed frames, plus egui stable_dt)
+    frame_wall_ms: Vec<f32>,
+    frame_egui_dt_ms: Vec<f32>,
+    hitches: Vec<String>,
+    // 3-phase telemetry
+    active: PhaseSamples,
+    cooldown: PhaseSamples,
+    true_idle: PhaseSamples,
+    trace: TriggerTrace,
 }
 
 static STATE: OnceLock<Mutex<BenchData>> = OnceLock::new();
@@ -107,6 +153,7 @@ struct PdhGpu {
     q: isize,
     eng: isize,
     ded: isize,
+    shared: isize,
     buf: Vec<u8>,
 }
 
@@ -119,15 +166,17 @@ impl PdhGpu {
             }
             let eng_path = platform::to_wide(&format!(r"\GPU Engine(pid_{pid}_*)\Utilization Percentage"));
             let ded_path = platform::to_wide(&format!(r"\GPU Process Memory(pid_{pid}_*)\Dedicated Usage"));
-            let mut eng = 0isize;
-            let mut ded = 0isize;
+            let sh_path = platform::to_wide(&format!(r"\GPU Process Memory(pid_{pid}_*)\Shared Usage"));
+            let (mut eng, mut ded, mut shared) = (0isize, 0isize, 0isize);
             let _ = PdhAddEnglishCounterW(q, eng_path.as_ptr(), 0, &mut eng);
             let _ = PdhAddEnglishCounterW(q, ded_path.as_ptr(), 0, &mut ded);
+            let _ = PdhAddEnglishCounterW(q, sh_path.as_ptr(), 0, &mut shared);
             PdhCollectQueryData(q);
             Some(Self {
                 q,
                 eng,
                 ded,
+                shared,
                 buf: Vec::new(),
             })
         }
@@ -160,15 +209,16 @@ impl PdhGpu {
         Vec::new()
     }
 
-    fn sample(&mut self) -> (f32, f32) {
+    fn sample(&mut self) -> (f32, f32, f32) {
         unsafe { PdhCollectQueryData(self.q) };
         let max_eng = self
             .read_values(self.eng, false)
             .into_iter()
             .fold(0.0f64, f64::max)
             .min(100.0) as f32;
-        let sum_ded_mb = self.read_values(self.ded, true).into_iter().sum::<f64>() as f32 / (1024.0 * 1024.0);
-        (max_eng, sum_ded_mb)
+        let ded_mb = self.read_values(self.ded, true).into_iter().sum::<f64>() as f32 / (1024.0 * 1024.0);
+        let sh_mb = self.read_values(self.shared, true).into_iter().sum::<f64>() as f32 / (1024.0 * 1024.0);
+        (max_eng, ded_mb, sh_mb)
     }
 }
 
@@ -197,14 +247,15 @@ fn read_cpu_ticks() -> (u64, u64) {
 
 pub fn init(label: &str) {
     ENABLED.store(true, Ordering::Relaxed);
-    let log_path = PathBuf::from(format!("bench_{label}.log"));
+    let now = Instant::now();
     {
         let mut d = state().lock().unwrap();
         d.label = label.to_string();
-        d.log_path = log_path;
+        d.log_path = PathBuf::from(format!("bench_{label}.log"));
+        d.started_at = Some(now);
+        d.last_closed_at = Some(now); // startup cooldown before first capture
     }
 
-    // Spawn 200ms telemetry sampler thread (only in --bench mode)
     std::thread::Builder::new()
         .name("shutter-bench-sampler".into())
         .spawn(|| {
@@ -212,7 +263,7 @@ pub fn init(label: &str) {
             let mut gpu = PdhGpu::new(pid);
             let (mut prev_proc, mut prev_sys) = read_cpu_ticks();
             loop {
-                std::thread::sleep(Duration::from_millis(200));
+                std::thread::sleep(Duration::from_millis(250));
                 if !ENABLED.load(Ordering::Relaxed) {
                     break;
                 }
@@ -222,21 +273,29 @@ pub fn init(label: &str) {
                 prev_proc = cur_proc;
                 prev_sys = cur_sys;
                 let cpu_pct = (dp / ds * 100.0) as f32;
-                let (gpu_pct, vram_ded_mb) = gpu.as_mut().map(|g| g.sample()).unwrap_or((0.0, 0.0));
+                let (gpu_pct, vram_ded_mb, vram_sh_mb) = gpu.as_mut().map(|g| g.sample()).unwrap_or((0.0, 0.0, 0.0));
                 let ram_mb = platform::working_set_mb();
                 let is_active = ACTIVE_OVERLAY.load(Ordering::Relaxed);
 
                 let mut d = state().lock().unwrap();
-                if is_active {
-                    d.active_cpu_samples.push(cpu_pct);
-                    d.active_gpu_samples.push(gpu_pct);
-                    d.active_ram_samples.push(ram_mb);
-                    d.active_vram_ded_samples.push(vram_ded_mb);
+                let bucket = if is_active {
+                    &mut d.active
                 } else {
-                    d.idle_cpu_samples.push(cpu_pct);
-                    d.idle_gpu_samples.push(gpu_pct);
-                    d.idle_ram_samples.push(ram_mb);
-                }
+                    let since_close = d
+                        .last_closed_at
+                        .map(|t| t.elapsed().as_secs_f32())
+                        .unwrap_or(0.0);
+                    if since_close >= 10.0 {
+                        &mut d.true_idle
+                    } else {
+                        &mut d.cooldown
+                    }
+                };
+                bucket.cpu_pct.push(cpu_pct);
+                bucket.gpu_pct.push(gpu_pct);
+                bucket.ram_ws_mb.push(ram_mb);
+                bucket.vram_ded_mb.push(vram_ded_mb);
+                bucket.vram_shared_mb.push(vram_sh_mb);
             }
         })
         .expect("spawn bench sampler");
@@ -246,43 +305,111 @@ pub fn mark_trigger() {
     if !is_enabled() {
         return;
     }
-    state().lock().unwrap().last_trigger_at = Some(Instant::now());
+    let mut d = state().lock().unwrap();
+    d.trace = TriggerTrace {
+        t_trigger: Some(Instant::now()),
+        ..Default::default()
+    };
 }
 
-pub fn record_capture(bitblt_ms: f32, swizzle_ms: f32, total_ms: f32) {
+pub fn mark_worker_start() {
+    if !is_enabled() {
+        return;
+    }
+    state().lock().unwrap().trace.t_worker_start = Some(Instant::now());
+}
+
+pub fn record_capture(backend: CaptureBackend, capture_ms: f32, swizzle_ms: f32) {
     if !is_enabled() {
         return;
     }
     let mut d = state().lock().unwrap();
-    d.bitblt_ms.push(bitblt_ms);
+    d.trace.t_capture_done = Some(Instant::now());
+    match backend {
+        CaptureBackend::Dxgi => d.capture_dxgi_ms.push(capture_ms),
+        CaptureBackend::BitBlt => d.capture_bitblt_ms.push(capture_ms),
+    }
     d.swizzle_ms.push(swizzle_ms);
-    d.capture_total_ms.push(total_ms);
+}
+
+pub fn mark_prepare_done() {
+    if !is_enabled() {
+        return;
+    }
+    state().lock().unwrap().trace.t_prepare_done = Some(Instant::now());
 }
 
 pub fn record_upload(upload_ms: f32) {
     if !is_enabled() {
         return;
     }
-    state().lock().unwrap().upload_ms.push(upload_ms);
+    let mut d = state().lock().unwrap();
+    d.trace.t_ui_recv = Some(Instant::now());
+    d.upload_ms.push(upload_ms);
 }
 
 pub fn mark_revealed() {
     if !is_enabled() {
         return;
     }
+    let now = Instant::now();
     let mut d = state().lock().unwrap();
-    if let Some(t0) = d.last_trigger_at.take() {
-        let ms = t0.elapsed().as_secs_f32() * 1000.0;
-        d.hotkey_to_reveal_ms.push(ms);
-        d.events.push(format!("reveal: {ms:.2} ms"));
+    let tr = std::mem::take(&mut d.trace);
+    if let Some(t0) = tr.t_trigger {
+        let total = now.duration_since(t0).as_secs_f32() * 1000.0;
+        d.hotkey_to_reveal_ms.push(total);
+        if let Some(tw) = tr.t_worker_start {
+            d.hook_to_worker_ms.push(tw.duration_since(t0).as_secs_f32() * 1000.0);
+            if let Some(tc) = tr.t_capture_done {
+                d.worker_capture_ms.push(tc.duration_since(tw).as_secs_f32() * 1000.0);
+                if let Some(tp) = tr.t_prepare_done {
+                    d.prepare_win_ms.push(tp.duration_since(tc).as_secs_f32() * 1000.0);
+                    if let Some(tu) = tr.t_ui_recv {
+                        d.win_to_ui_ms.push(tu.duration_since(tp).as_secs_f32() * 1000.0);
+                        d.ui_to_reveal_ms.push(now.duration_since(tu).as_secs_f32() * 1000.0);
+                    }
+                }
+            }
+        }
     }
 }
 
-pub fn record_frame(dt_ms: f32) {
+pub fn record_frame(egui_dt_ms: f32, is_dragging: bool) {
     if !is_enabled() {
         return;
     }
-    state().lock().unwrap().frame_ms.push(dt_ms);
+    let now = Instant::now();
+    let mut d = state().lock().unwrap();
+    let fi = d.frame_in_capture;
+    let cap_idx = d.capture_idx;
+    d.frame_in_capture += 1;
+    let wall_ms = d
+        .prev_frame_instant
+        .map(|p| now.duration_since(p).as_secs_f32() * 1000.0);
+    d.prev_frame_instant = Some(now);
+
+    d.frame_egui_dt_ms.push(egui_dt_ms);
+    if let Some(w) = wall_ms {
+        d.frame_wall_ms.push(w);
+        if w > 20.0 || egui_dt_ms > 20.0 {
+            let t_s = d.started_at.map(|s| now.duration_since(s).as_secs_f32()).unwrap_or(0.0);
+            let ctx_tag = if fi <= 2 {
+                "wake/first-frame"
+            } else if is_dragging {
+                "dragging"
+            } else {
+                "idle-overlay (60Hz cap)"
+            };
+            d.hitches.push(format!(
+                "  t={t_s:6.2}s  cap#{cap_idx:<2} frame#{fi:<4} wall={w:6.2}ms  egui_dt={egui_dt_ms:6.2}ms  [{ctx_tag}]"
+            ));
+        }
+    } else if egui_dt_ms > 20.0 {
+        let t_s = d.started_at.map(|s| now.duration_since(s).as_secs_f32()).unwrap_or(0.0);
+        d.hitches.push(format!(
+            "  t={t_s:6.2}s  cap#{cap_idx:<2} frame#0    wall=  N/A   egui_dt={egui_dt_ms:6.2}ms  [first-revealed-frame (stale dt from sleep)]"
+        ));
+    }
 }
 
 pub fn record_commit(crop_ms: f32, clip_ms: f32, total_ms: f32) {
@@ -293,9 +420,6 @@ pub fn record_commit(crop_ms: f32, clip_ms: f32, total_ms: f32) {
     d.crop_ms.push(crop_ms);
     d.clipboard_ms.push(clip_ms);
     d.release_to_clipboard_ms.push(total_ms);
-    d.events.push(format!(
-        "commit: crop={crop_ms:.2}ms clip={clip_ms:.2}ms total={total_ms:.2}ms"
-    ));
 }
 
 pub fn record_png_save(ms: f32) {
@@ -318,6 +442,24 @@ fn stats(v: &[f32]) -> (f32, f32, f32, f32) {
     (mean, p50, p95, max)
 }
 
+fn fmt_row(name: &str, v: &[f32], unit: &str) -> String {
+    let (mean, p50, p95, max) = stats(v);
+    format!(
+        "{name:<28} n={:<4} mean={mean:6.2}{unit}  p50={p50:6.2}{unit}  p95={p95:6.2}{unit}  max={max:6.2}{unit}\n",
+        v.len()
+    )
+}
+
+fn fmt_phase(title: &str, p: &PhaseSamples) -> String {
+    let mut s = format!("\n--- {title} ---\n");
+    s.push_str(&fmt_row("cpu_pct", &p.cpu_pct, "%"));
+    s.push_str(&fmt_row("gpu_pct", &p.gpu_pct, "%"));
+    s.push_str(&fmt_row("ram_ws_mb", &p.ram_ws_mb, "MB"));
+    s.push_str(&fmt_row("vram_ded_mb", &p.vram_ded_mb, "MB"));
+    s.push_str(&fmt_row("vram_shared_mb", &p.vram_shared_mb, "MB"));
+    s
+}
+
 pub fn flush_report() {
     if !is_enabled() {
         return;
@@ -325,122 +467,41 @@ pub fn flush_report() {
     ENABLED.store(false, Ordering::Relaxed);
     let d = state().lock().unwrap();
     let mut out = String::new();
-    out.push_str(&format!("=== SHUTTER BENCHMARK: {} ===\n", d.label));
+    out.push_str(&format!("=== SHUTTER BENCHMARK (MANUAL): {} ===\n\n", d.label));
 
-    let fmt_row = |name: &str, v: &[f32], unit: &str| -> String {
-        let (mean, p50, p95, max) = stats(v);
-        format!(
-            "{name:<28} n={:<4} mean={mean:6.2}{unit}  p50={p50:6.2}{unit}  p95={p95:6.2}{unit}  max={max:6.2}{unit}\n",
-            v.len()
-        )
-    };
-
-    out.push_str(&fmt_row("bitblt_ms", &d.bitblt_ms, "ms"));
+    out.push_str("--- Capture & Hotkey -> Reveal Breakdown ---\n");
+    out.push_str(&fmt_row("capture_dxgi_ms", &d.capture_dxgi_ms, "ms"));
+    out.push_str(&fmt_row("capture_bitblt_ms", &d.capture_bitblt_ms, "ms"));
     out.push_str(&fmt_row("swizzle_ms", &d.swizzle_ms, "ms"));
-    out.push_str(&fmt_row("capture_total_ms", &d.capture_total_ms, "ms"));
     out.push_str(&fmt_row("tex_upload_ms", &d.upload_ms, "ms"));
+    out.push_str(&fmt_row("  stage1_hook_to_worker_ms", &d.hook_to_worker_ms, "ms"));
+    out.push_str(&fmt_row("  stage2_worker_capture_ms", &d.worker_capture_ms, "ms"));
+    out.push_str(&fmt_row("  stage3_prepare_win_ms", &d.prepare_win_ms, "ms"));
+    out.push_str(&fmt_row("  stage4_win_to_ui_ms", &d.win_to_ui_ms, "ms"));
+    out.push_str(&fmt_row("  stage5_ui_to_reveal_ms", &d.ui_to_reveal_ms, "ms"));
     out.push_str(&fmt_row("hotkey_to_reveal_ms", &d.hotkey_to_reveal_ms, "ms"));
+
+    out.push_str("\n--- Commit & Save ---\n");
     out.push_str(&fmt_row("crop_ms", &d.crop_ms, "ms"));
     out.push_str(&fmt_row("clipboard_ms", &d.clipboard_ms, "ms"));
     out.push_str(&fmt_row("release_to_clipboard_ms", &d.release_to_clipboard_ms, "ms"));
     out.push_str(&fmt_row("png_save_ms", &d.png_save_ms, "ms"));
-    out.push_str(&fmt_row("active_frame_ms", &d.frame_ms, "ms"));
-    out.push_str(&fmt_row("active_cpu_pct", &d.active_cpu_samples, "%"));
-    out.push_str(&fmt_row("active_gpu_pct", &d.active_gpu_samples, "%"));
-    out.push_str(&fmt_row("active_ram_ws_mb", &d.active_ram_samples, "MB"));
-    out.push_str(&fmt_row("active_vram_ded_mb", &d.active_vram_ded_samples, "MB"));
-    out.push_str(&fmt_row("idle_cpu_pct", &d.idle_cpu_samples, "%"));
-    out.push_str(&fmt_row("idle_gpu_pct", &d.idle_gpu_samples, "%"));
-    out.push_str(&fmt_row("idle_ram_ws_mb", &d.idle_ram_samples, "MB"));
+
+    out.push_str("\n--- Active Frame Pacing ---\n");
+    out.push_str(&fmt_row("active_frame_wall_ms", &d.frame_wall_ms, "ms"));
+    out.push_str(&fmt_row("active_frame_egui_dt_ms", &d.frame_egui_dt_ms, "ms"));
+
+    out.push_str(&fmt_phase("Phase: ACTIVE (overlay open)", &d.active));
+    out.push_str(&fmt_phase("Phase: COOLDOWN (0..10s after close)", &d.cooldown));
+    out.push_str(&fmt_phase("Phase: TRUE IDLE (>=10s untouched)", &d.true_idle));
+
+    out.push_str(&format!("\n--- Frames > 20ms ({} total) ---\n", d.hitches.len()));
+    for h in d.hitches.iter().take(40) {
+        out.push_str(h);
+        out.push('\n');
+    }
 
     if let Ok(mut f) = OpenOptions::new().create(true).write(true).truncate(true).open(&d.log_path) {
         let _ = f.write_all(out.as_bytes());
     }
-}
-
-#[link(name = "user32")]
-extern "system" {
-    fn SetCursorPos(x: i32, y: i32) -> i32;
-    fn mouse_event(flags: u32, dx: u32, dy: u32, data: u32, extra: usize);
-}
-
-const MOUSEEVENTF_LEFTDOWN: u32 = 0x0002;
-const MOUSEEVENTF_LEFTUP: u32 = 0x0004;
-
-fn save_overlay_snapshot(path: &str) {
-    if let Some(cap) = crate::capture::capture_virtual_screen_raw() {
-        let _ = std::fs::create_dir_all("bench_shots");
-        if let Some(img) = image::RgbaImage::from_raw(cap.width, cap.height, cap.rgba) {
-            let _ = img.save(path);
-        }
-    }
-}
-
-/// Drives 5 real end-to-end capture -> drag -> commit cycles + idle settle using real OS mouse input.
-pub fn spawn_auto_driver(label: String, take_shots: bool) {
-    std::thread::Builder::new()
-        .name("shutter-bench-driver".into())
-        .spawn(move || {
-            // Wait for startup hide + working-set trim
-            std::thread::sleep(Duration::from_millis(2400));
-
-            let mons = platform::monitor_rects();
-            let primary = mons.first().copied().unwrap_or(platform::Rect {
-                left: 0,
-                top: 0,
-                right: 1920,
-                bottom: 1080,
-            });
-            let cx = (primary.left + primary.right) / 2;
-            let cy = (primary.top + primary.bottom) / 2;
-
-            for cycle in 0..5 {
-                unsafe { SetCursorPos(cx - 260, cy - 160) };
-                std::thread::sleep(Duration::from_millis(80));
-
-                crate::tray_hook::trigger_from_bench();
-
-                // Wait until overlay is active & revealed
-                let wait_t0 = Instant::now();
-                while !ACTIVE_OVERLAY.load(Ordering::Relaxed) && wait_t0.elapsed() < Duration::from_secs(2) {
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-                std::thread::sleep(Duration::from_millis(280));
-
-                // Move cursor slightly to test velocity tilt + capture open overlay shot on cycle 0
-                for step in 0..8 {
-                    let x = cx - 260 + step * 18;
-                    let y = cy - 160 + step * 4;
-                    unsafe { SetCursorPos(x, y) };
-                    std::thread::sleep(Duration::from_millis(16));
-                }
-                if take_shots && cycle == 0 {
-                    save_overlay_snapshot(&format!("bench_shots/{label}_open.png"));
-                }
-
-                // Real mouse-down drag across a 520x320 region over ~600ms
-                unsafe { mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0) };
-                for step in 1..=36 {
-                    let f = step as f32 / 36.0;
-                    let x = (cx - 120) + (f * 520.0) as i32;
-                    let y = (cy - 130) + (f * 320.0) as i32;
-                    unsafe { SetCursorPos(x, y) };
-                    if take_shots && cycle == 0 && step == 30 {
-                        std::thread::sleep(Duration::from_millis(30));
-                        save_overlay_snapshot(&format!("bench_shots/{label}_drag.png"));
-                    }
-                    std::thread::sleep(Duration::from_millis(16));
-                }
-                unsafe { mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0) };
-
-                // Brief gap between spam captures
-                std::thread::sleep(Duration::from_millis(450));
-            }
-
-            // Collect 2.5s of post-stress idle telemetry
-            std::thread::sleep(Duration::from_millis(2500));
-            flush_report();
-            crate::tray_hook::quit_from_bench();
-        })
-        .expect("spawn bench auto driver");
 }

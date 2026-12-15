@@ -232,7 +232,7 @@ impl eframe::App for ShutterApp {
                     bench::set_overlay_active(true);
                     bench::mark_revealed();
                 } else if *revealed {
-                    bench::record_frame(ctx.input(|i| i.stable_dt) * 1000.0);
+                    bench::record_frame(ctx.input(|i| i.stable_dt) * 1000.0, state.drag_start.is_some());
                 }
 
                 let mut acts = Vec::new();
@@ -377,16 +377,11 @@ fn main() -> eframe::Result<()> {
         None => return Ok(()),
     };
 
-    // Optional benchmark mode: `--bench <label>` (manual) or `--bench-auto <label>` (automated 5-cycle stress test)
+    // Optional manual benchmark mode: `--bench <label>`
     let args: Vec<String> = std::env::args().collect();
-    if let Some(pos) = args.iter().position(|a| a == "--bench" || a == "--bench-auto") {
-        let label = args.get(pos + 1).cloned().unwrap_or_else(|| "run".into());
-        let auto = args[pos] == "--bench-auto";
-        let take_shots = args.iter().any(|a| a == "--shots");
+    if let Some(pos) = args.iter().position(|a| a == "--bench") {
+        let label = args.get(pos + 1).cloned().unwrap_or_else(|| "manual".into());
         bench::init(&label);
-        if auto {
-            bench::spawn_auto_driver(label, take_shots);
-        }
     }
 
     // 2. Per-Monitor V2 DPI awareness for exact multi-monitor physical pixel coordinates.

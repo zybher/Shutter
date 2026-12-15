@@ -80,23 +80,6 @@ pub fn set_overlay_active(active: bool) {
     crate::bench::set_overlay_active(active);
 }
 
-pub fn trigger_from_bench() {
-    request_capture(0);
-}
-
-pub fn quit_from_bench() {
-    if let Some(tx) = EVENT_TX.get() {
-        let _ = tx.send(AppEvent::Quit);
-    }
-    let overlay = OVERLAY_HWND.load(Ordering::Relaxed);
-    if overlay != 0 {
-        unsafe {
-            PostMessageW(overlay, WM_CLOSE, 0, 0);
-        }
-    }
-    wake_ui();
-}
-
 pub fn request_shutdown() {
     let hwnd = TRAY_HWND.load(Ordering::Relaxed);
     if hwnd != 0 {
@@ -235,9 +218,10 @@ fn trigger_capture_now() {
     if OVERLAY_ACTIVE.swap(true, Ordering::AcqRel) {
         return;
     }
+    crate::bench::mark_worker_start();
     let cursor = platform::cursor_pos();
 
-    // Zero-copy DXGI Desktop Duplication + WGL_NV_DX_interop2 path (~1 ms, 0 MB CPU RAM)
+    // Zero-copy DXGI Desktop Duplication + WGL_NV_DX_interop2 path (~0.5 ms, 0 MB CPU RAM)
     if vignette_gl::supports_dx_interop() {
         if let Some(frame) = dxgi_capture::capture_gpu() {
             let (vx, vy, vw, vh) = (frame.vx, frame.vy, frame.width as i32, frame.height as i32);
@@ -248,6 +232,7 @@ fn trigger_capture_now() {
             if overlay != 0 {
                 platform::prepare_overlay_hidden(overlay, vx, vy, vw, vh);
             }
+            crate::bench::mark_prepare_done();
             wake_ui();
             return;
         }
@@ -273,6 +258,7 @@ fn trigger_capture_now() {
     if overlay != 0 {
         platform::prepare_overlay_hidden(overlay, vx, vy, vw, vh);
     }
+    crate::bench::mark_prepare_done();
     wake_ui();
 }
 
@@ -446,7 +432,6 @@ pub fn spawn(tx: Sender<AppEvent>, ctx: egui::Context) {
     std::thread::Builder::new()
         .name("shutter-capture".into())
         .spawn(move || {
-            dxgi_capture::warmup();
             while let Ok(delay_ms) = cap_rx.recv() {
                 if delay_ms > 0 {
                     std::thread::sleep(std::time::Duration::from_millis(delay_ms));

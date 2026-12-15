@@ -334,7 +334,7 @@ impl DxgiCapturer {
         }
     }
 
-    fn capture(&mut self) -> Option<DxgiCaptureResult> {
+    fn capture(&mut self, record_bench: bool) -> Option<DxgiCaptureResult> {
         let t0 = Instant::now();
         if self.outputs.is_empty() && !self.rebuild_outputs() {
             return None;
@@ -384,7 +384,7 @@ impl DxgiCapturer {
                 if !self.rebuild_outputs() {
                     return None;
                 }
-                return self.capture();
+                return self.capture(record_bench);
             }
 
             // Flush GPU command buffer so WGL_NV_DX_interop sees the freshly copied snapshot immediately.
@@ -410,7 +410,9 @@ impl DxgiCapturer {
         let vw = (max_x - min_x).max(1) as u32;
         let vh = (max_y - min_y).max(1) as u32;
         let ms = t0.elapsed().as_secs_f32() * 1000.0;
-        crate::bench::record_capture(ms, 0.0, ms);
+        if record_bench {
+            crate::bench::record_capture(crate::bench::CaptureBackend::Dxgi, ms, 0.0);
+        }
 
         Some(DxgiCaptureResult {
             d3d_device: self.device as usize,
@@ -551,24 +553,18 @@ fn lock_capturer() -> &'static Mutex<Option<DxgiCapturer>> {
     CAPTURER.get_or_init(|| Mutex::new(DxgiCapturer::new()))
 }
 
-/// Initializes D3D11 + DXGI Desktop Duplication warmly at startup (off the UI thread)
-/// and returns `(d3d_device, generation, dx_textures)` so OpenGL can pre-register WGL interop.
+/// Initializes D3D11 + DXGI Desktop Duplication warmly at startup (does NOT count as a user capture).
 pub fn warmup_and_get_handles() -> Option<(usize, u64, Vec<usize>)> {
     let mut guard = lock_capturer().lock().unwrap();
     let cap = guard.as_mut()?;
-    let res = cap.capture()?;
+    let res = cap.capture(false)?;
     let texes = res.monitors.iter().map(|m| m.dx_tex).collect();
     Some((res.d3d_device, res.generation, texes))
 }
 
-/// Initializes D3D11 + DXGI Desktop Duplication warmly at startup (off the UI thread).
-pub fn warmup() {
-    let _ = warmup_and_get_handles();
-}
-
 pub fn capture_gpu() -> Option<DxgiCaptureResult> {
     let mut guard = lock_capturer().lock().unwrap();
-    guard.as_mut()?.capture()
+    guard.as_mut()?.capture(true)
 }
 
 pub fn readback_crop_bgra(abs_x0: i32, abs_y0: i32, abs_x1: i32, abs_y1: i32) -> Option<(u32, u32, Vec<u8>)> {
