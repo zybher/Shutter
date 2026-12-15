@@ -57,7 +57,8 @@ const TPM_BOTTOMALIGN: u32 = 0x0020;
 const ID_CAPTURE: usize = 1001;
 const ID_OPEN_FOLDER: usize = 1002;
 const ID_AUTOSTART: usize = 1003;
-const ID_QUIT: usize = 1004;
+const ID_DISABLE_SNIP_PRTSC: usize = 1004;
+const ID_QUIT: usize = 1005;
 
 const TRAY_UID: u32 = 1;
 
@@ -347,6 +348,7 @@ fn show_tray_menu(hwnd: Hwnd) {
         let capture_lbl = platform::to_wide("Capture Now (PrtSc)");
         let folder_lbl = platform::to_wide("Open Screenshots Folder");
         let autostart_lbl = platform::to_wide("Start with Windows");
+        let snip_lbl = platform::to_wide("Disable Windows Snipping Tool PrtSc");
         let quit_lbl = platform::to_wide("Quit Shutter");
 
         let auto_flags = if platform::is_autostart_enabled() {
@@ -354,10 +356,17 @@ fn show_tray_menu(hwnd: Hwnd) {
         } else {
             MF_STRING
         };
+        let snip_flags = if platform::is_windows_snipping_prtsc_disabled() {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        };
 
         AppendMenuW(menu, MF_STRING, ID_CAPTURE, capture_lbl.as_ptr());
         AppendMenuW(menu, MF_STRING, ID_OPEN_FOLDER, folder_lbl.as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         AppendMenuW(menu, auto_flags, ID_AUTOSTART, autostart_lbl.as_ptr());
+        AppendMenuW(menu, snip_flags, ID_DISABLE_SNIP_PRTSC, snip_lbl.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         AppendMenuW(menu, MF_STRING, ID_QUIT, quit_lbl.as_ptr());
 
@@ -405,6 +414,10 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: Hwnd, msg: u32, w_param: usize, l_
                 ID_AUTOSTART => {
                     let next = !platform::is_autostart_enabled();
                     platform::set_autostart(next);
+                }
+                ID_DISABLE_SNIP_PRTSC => {
+                    let next = !platform::is_windows_snipping_prtsc_disabled();
+                    platform::set_windows_snipping_prtsc_disabled(next);
                 }
                 ID_QUIT => {
                     crate::bench::flush_report();

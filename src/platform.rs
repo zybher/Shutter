@@ -55,6 +55,7 @@ const HKEY_CURRENT_USER: Hkey = 0x8000_0001u32 as isize;
 const KEY_READ: u32 = 0x20019;
 const KEY_SET_VALUE: u32 = 0x0002;
 const REG_SZ: u32 = 1;
+const REG_DWORD: u32 = 4;
 
 #[repr(C)]
 pub struct Point {
@@ -539,6 +540,57 @@ pub fn set_autostart(enabled: bool) {
         } else {
             RegDeleteValueW(hkey, val.as_ptr());
         }
+        RegCloseKey(hkey);
+    }
+}
+
+const KBD_KEY: &str = "Control Panel\\Keyboard";
+const PRTSC_SNIP_VAL: &str = "PrintScreenKeyForSnippingEnabled";
+
+/// Returns true if Windows' built-in "Use the Print screen key to open screen capture" is disabled (0).
+pub fn is_windows_snipping_prtsc_disabled() -> bool {
+    let subkey = to_wide(KBD_KEY);
+    let val = to_wide(PRTSC_SNIP_VAL);
+    unsafe {
+        let mut hkey: Hkey = 0;
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+            return false;
+        }
+        let mut ty: u32 = 0;
+        let mut data: u32 = 1;
+        let mut len: u32 = 4;
+        let ok = RegQueryValueExW(
+            hkey,
+            val.as_ptr(),
+            std::ptr::null_mut(),
+            &mut ty,
+            &mut data as *mut u32 as *mut u8,
+            &mut len,
+        ) == 0;
+        RegCloseKey(hkey);
+        ok && data == 0
+    }
+}
+
+/// Sets Windows' "Use the Print screen key to open screen capture" setting (`disabled = true` sets 0,
+/// `disabled = false` restores 1). Completely reversible from the tray menu.
+pub fn set_windows_snipping_prtsc_disabled(disabled: bool) {
+    let subkey = to_wide(KBD_KEY);
+    let val = to_wide(PRTSC_SNIP_VAL);
+    let dword: u32 = if disabled { 0 } else { 1 };
+    unsafe {
+        let mut hkey: Hkey = 0;
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_SET_VALUE, &mut hkey) != 0 {
+            return;
+        }
+        RegSetValueExW(
+            hkey,
+            val.as_ptr(),
+            0,
+            REG_DWORD,
+            &dword as *const u32 as *const u8,
+            4,
+        );
         RegCloseKey(hkey);
     }
 }
