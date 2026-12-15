@@ -1,6 +1,16 @@
-# Shutter
+<p align="center">
+  <img src="assets/shutter.svg" alt="Shutter Icon" width="96" height="96" />
+</p>
 
-A fast, lightweight, single-instance native Windows snipping tool written in **Rust + egui (`glow`)** with hand-written Win32/DXGI FFI and custom GLSL shaders.
+<h1 align="center">Shutter</h1>
+
+<p align="center">
+  A fast, lightweight, single-instance native Windows snipping tool written in <strong>Rust + egui (glow)</strong> with hand-written Win32/DXGI FFI and custom GLSL shaders.
+</p>
+
+<p align="center">
+  <img src="assets/demo.gif" alt="Shutter Demo" width="100%" />
+</p>
 
 Built to replace Windows Snipping Tool's laggy startup and background instance stacking with millisecond response, `0%` idle CPU/GPU, and `~2.7 MB` idle RAM.
 
