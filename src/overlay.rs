@@ -186,9 +186,9 @@ pub fn draw(
         }
     }
 
-    // 4. Glowing mint-green dotted selection border & matching fluid-green dimensions pill
+    // 4. Glowing mint-green dotted selection border (single GPU SDF pass!) & matching fluid-green dimensions pill
     if let Some(sel) = active_sel {
-        draw_glowing_dotted_rect(p, sel, elapsed_s);
+        vignette_gl::paint_dotted_rect(p, sel, elapsed_s, 1.0);
 
         let (pw, ph) = selection_pixel_size(sel, screen, st.img_w, st.img_h);
         let mon = monitor_containing_point(st, screen, sel.center());
@@ -245,50 +245,6 @@ pub fn selection_pixel_bounds(sel: Rect, screen: Rect, img_w: u32, img_h: u32) -
 fn selection_pixel_size(sel: Rect, screen: Rect, img_w: u32, img_h: u32) -> (u32, u32) {
     let (x0, y0, x1, y1) = selection_pixel_bounds(sel, screen, img_w, img_h);
     (x1.saturating_sub(x0), y1.saturating_sub(y0))
-}
-
-fn draw_glowing_dotted_edge(p: &egui::Painter, a: Pos2, b: Pos2, phase: f32) {
-    let delta = b - a;
-    let len = delta.length();
-    if len < 1.0 {
-        return;
-    }
-    let dir = delta / len;
-    let dash = 5.0_f32;
-    let gap = 4.0_f32;
-    let step = dash + gap;
-
-    let glow_wide = Stroke::new(5.5_f32, theme::accent_glow(36));
-    let glow_mid = Stroke::new(3.0_f32, theme::accent_glow(92));
-    let core = Stroke::new(1.5_f32, Color32::from_rgb(132, 255, 184));
-
-    let mut dist = -(phase.rem_euclid(step));
-    while dist < len {
-        let s0 = dist.max(0.0);
-        let s1 = (dist + dash).min(len);
-        if s1 > s0 {
-            let p0 = a + dir * s0;
-            let p1 = a + dir * s1;
-            p.line_segment([p0, p1], glow_wide);
-            p.line_segment([p0, p1], glow_mid);
-            p.line_segment([p0, p1], core);
-        }
-        dist += step;
-    }
-}
-
-/// Crisp Snipping-Tool-style dotted selection rectangle in luminous glowing mint-green.
-fn draw_glowing_dotted_rect(p: &egui::Painter, r: Rect, elapsed_s: f32) {
-    let phase = elapsed_s * 16.0;
-    let tl = pos2(r.min.x.round() + 0.5, r.min.y.round() + 0.5);
-    let tr = pos2(r.max.x.round() + 0.5, r.min.y.round() + 0.5);
-    let br = pos2(r.max.x.round() + 0.5, r.max.y.round() + 0.5);
-    let bl = pos2(r.min.x.round() + 0.5, r.max.y.round() + 0.5);
-
-    draw_glowing_dotted_edge(p, tl, tr, phase);
-    draw_glowing_dotted_edge(p, tr, br, phase);
-    draw_glowing_dotted_edge(p, br, bl, phase);
-    draw_glowing_dotted_edge(p, bl, tl, phase);
 }
 
 fn draw_size_badge(

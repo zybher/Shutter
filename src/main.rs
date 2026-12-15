@@ -56,7 +56,11 @@ impl ShutterApp {
         setup_fonts_and_style(&cc.egui_ctx);
         if let Some(gl) = &cc.gl {
             vignette_gl::precompile(gl);
-            let _ = vignette_gl::supports_dx_interop();
+            if vignette_gl::supports_dx_interop() {
+                if let Some((dev, gen, texes)) = dxgi_capture::warmup_and_get_handles() {
+                    vignette_gl::warmup_interop(gl, dev, gen, &texes);
+                }
+            }
         }
 
         let (tx, rx) = mpsc::channel();

@@ -172,8 +172,6 @@ pub struct DxgiMonitorFrame {
     /// Raw `ID3D11Texture2D*` owned by the global `DxgiCapturer` (valid for `generation`).
     pub dx_tex: usize,
     pub rect: platform::Rect,
-    pub width: u32,
-    pub height: u32,
 }
 
 pub struct DxgiCaptureResult {
@@ -411,8 +409,6 @@ impl DxgiCapturer {
             monitors.push(DxgiMonitorFrame {
                 dx_tex: out.snapshot as usize,
                 rect: out.rect,
-                width: out.width,
-                height: out.height,
             });
         }
         let vw = (max_x - min_x).max(1) as u32;
@@ -559,12 +555,19 @@ fn lock_capturer() -> &'static Mutex<Option<DxgiCapturer>> {
     CAPTURER.get_or_init(|| Mutex::new(DxgiCapturer::new()))
 }
 
+/// Initializes D3D11 + DXGI Desktop Duplication warmly at startup (off the UI thread)
+/// and returns `(d3d_device, generation, dx_textures)` so OpenGL can pre-register WGL interop.
+pub fn warmup_and_get_handles() -> Option<(usize, u64, Vec<usize>)> {
+    let mut guard = lock_capturer().lock().unwrap();
+    let cap = guard.as_mut()?;
+    let res = cap.capture()?;
+    let texes = res.monitors.iter().map(|m| m.dx_tex).collect();
+    Some((res.d3d_device, res.generation, texes))
+}
+
 /// Initializes D3D11 + DXGI Desktop Duplication warmly at startup (off the UI thread).
 pub fn warmup() {
-    let mut guard = lock_capturer().lock().unwrap();
-    if let Some(cap) = guard.as_mut() {
-        let _ = cap.capture();
-    }
+    let _ = warmup_and_get_handles();
 }
 
 pub fn capture_gpu() -> Option<DxgiCaptureResult> {
