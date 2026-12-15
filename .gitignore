@@ -1,5 +1,6 @@
 /target/
 /shutter.exe
-/bench_*.csv
-/bench_*.log
+*.log
+*.csv
 /bench_shots/
+EGUI_GUIDE.md
