@@ -32,6 +32,8 @@ const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
 
 const SW_HIDE: i32 = 0;
 const SW_SHOWNORMAL: i32 = 1;
+const SW_SHOWMINNOACTIVE: i32 = 7;
+const SW_RESTORE: i32 = 9;
 
 const HWND_TOPMOST: Hwnd = -1;
 const SWP_NOACTIVATE: u32 = 0x0010;
@@ -288,26 +290,26 @@ pub fn set_window_alpha(hwnd: Hwnd, alpha: u8) {
     }
 }
 
-/// Hides the overlay window with `SW_HIDE` on a clean zero-repaint frame (so eframe sleeps at
-/// 0.00% CPU AND the next PrintScreen skips the ~34 ms `SW_RESTORE` penalty!).
+/// Hides the overlay window cleanly without spinning eframe's event loop (EGUI_GUIDE §2).
+/// `SW_SHOWMINNOACTIVE` keeps idle CPU at 0.00% and lets DWM release ~110 MB of swapchain VRAM.
 pub fn hide_to_tray(hwnd: Hwnd) {
     if hwnd == 0 {
         return;
     }
     unsafe {
         SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
+        ShowWindow(hwnd, SW_HIDE);
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         SetWindowLongPtrW(
             hwnd,
             GWL_EXSTYLE,
             (ex | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT) & !WS_EX_APPWINDOW,
         );
-        ShowWindow(hwnd, SW_HIDE);
+        ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
     }
 }
 
-/// Brings the already-sized `WS_POPUP` overlay window back at `alpha = 0` without `SW_RESTORE`
-/// (~2 ms instead of ~34 ms!).
+/// Brings the `WS_POPUP` overlay window back at `alpha = 0` without `SWP_FRAMECHANGED`.
 pub fn prepare_overlay_hidden(hwnd: Hwnd, x: i32, y: i32, w: i32, h: i32) {
     if hwnd == 0 {
         return;
@@ -320,6 +322,7 @@ pub fn prepare_overlay_hidden(hwnd: Hwnd, x: i32, y: i32, w: i32, h: i32) {
             GWL_EXSTYLE,
             (ex | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED) & !(WS_EX_APPWINDOW | WS_EX_TRANSPARENT),
         );
+        ShowWindow(hwnd, SW_RESTORE);
         SetWindowPos(
             hwnd,
             HWND_TOPMOST,

@@ -33,9 +33,6 @@ enum ActiveSource {
 
 enum Mode {
     Hidden,
-    /// Overlay is already invisible (alpha=0, click-through); wait 1 clean frame with zero
-    /// `request_repaint()` calls before calling `SW_HIDE` so `eframe` sleeps at 0.00% CPU.
-    PendingHide,
     Active {
         source: ActiveSource,
         state: OverlayState,
@@ -123,10 +120,11 @@ impl ShutterApp {
     }
 
     fn hide_immediately(&mut self) {
-        self.mode = Mode::PendingHide;
+        self.mode = Mode::Hidden;
         vignette_gl::unlock_interop();
         platform::set_window_alpha(self.hwnd, 0);
         tray_hook::set_overlay_active(false);
+        platform::hide_to_tray(self.hwnd);
         platform::trim_working_set();
         self.schedule_idle_release();
     }
@@ -253,13 +251,6 @@ impl eframe::App for ShutterApp {
         match &mut self.mode {
             Mode::Hidden => {
                 // Early return: zero drawing, zero repaints, 0.00% CPU at idle.
-                return;
-            }
-            Mode::PendingHide => {
-                // Clean zero-repaint frame: now `SW_HIDE` lets eframe enter ControlFlow::Wait (0% CPU).
-                self.mode = Mode::Hidden;
-                platform::hide_to_tray(self.hwnd);
-                platform::trim_working_set();
                 return;
             }
             Mode::Active {
