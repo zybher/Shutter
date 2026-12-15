@@ -1,0 +1,317 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod anim;
+mod capture;
+mod clipboard;
+mod overlay;
+mod platform;
+mod saver;
+mod theme;
+mod tray_hook;
+mod vignette_gl;
+
+use eframe::egui;
+use std::sync::mpsc::{self, Receiver};
+use std::time::Duration;
+
+use capture::CapturedDesktop;
+use overlay::{Act, OverlayState};
+use tray_hook::AppEvent;
+
+const WINDOW_TITLE: &str = "ShutterOverlay";
+
+enum Mode {
+    Hidden,
+    Active {
+        desktop: CapturedDesktop,
+        tex: egui::TextureHandle,
+        state: OverlayState,
+        /// Counts rendered frames while window alpha is 0 so we reveal atomically after frame 1
+        /// is already in the swapchain (zero white flash / zero 2nd-monitor jitter).
+        frames_drawn: u8,
+        revealed: bool,
+    },
+}
+
+struct ShutterApp {
+    rx: Receiver<AppEvent>,
+    hwnd: platform::Hwnd,
+    mode: Mode,
+    show_stats: bool,
+    initialized_hide: bool,
+}
+
+impl ShutterApp {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        setup_fonts_and_style(&cc.egui_ctx);
+
+        let (tx, rx) = mpsc::channel();
+        tray_hook::spawn(tx, cc.egui_ctx.clone());
+
+        Self {
+            rx,
+            hwnd: 0,
+            mode: Mode::Hidden,
+            show_stats: false,
+            initialized_hide: false,
+        }
+    }
+
+    fn ensure_hwnd(&mut self) {
+        if self.hwnd == 0 {
+            let h = platform::find_window_by_title(WINDOW_TITLE);
+            if h != 0 {
+                self.hwnd = h;
+                platform::configure_overlay_window(h);
+                tray_hook::set_overlay_hwnd(h);
+            }
+        }
+    }
+
+    fn hide_immediately(&mut self) {
+        self.mode = Mode::Hidden;
+        platform::set_window_alpha(self.hwnd, 0);
+        tray_hook::set_overlay_active(false);
+        platform::hide_to_tray(self.hwnd);
+        platform::trim_working_set();
+    }
+
+    fn upload_desktop_texture(ctx: &egui::Context, desktop: &CapturedDesktop) -> egui::TextureHandle {
+        let max_side = ctx.input(|i| i.max_texture_side).max(2048);
+        let (w, h) = (desktop.width as usize, desktop.height as usize);
+        let img = if w <= max_side && h <= max_side {
+            egui::ColorImage::from_rgba_unmultiplied([w, h], &desktop.rgba)
+        } else {
+            // Downsample preview texture only if virtual desktop exceeds GPU max texture dimension;
+            // full-res `desktop.rgba` is still used for pixel-exact cropping.
+            let scale = (max_side as f32 / w.max(h) as f32).min(1.0);
+            let nw = ((w as f32 * scale) as usize).max(1);
+            let nh = ((h as f32 * scale) as usize).max(1);
+            let mut down = vec![0u8; nw * nh * 4];
+            for y in 0..nh {
+                let sy = (y * h) / nh;
+                for x in 0..nw {
+                    let sx = (x * w) / nw;
+                    let si = (sy * w + sx) * 4;
+                    let di = (y * nw + x) * 4;
+                    down[di..di + 4].copy_from_slice(&desktop.rgba[si..si + 4]);
+                }
+            }
+            egui::ColorImage::from_rgba_unmultiplied([nw, nh], &down)
+        };
+        ctx.load_texture("sh_desktop", img, egui::TextureOptions::LINEAR)
+    }
+}
+
+impl eframe::App for ShutterApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        let c = theme::chrome();
+        [c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0, 1.0]
+    }
+
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let now = ctx.input(|i| i.time);
+        self.ensure_hwnd();
+
+        // Hide immediately on first frame so Shutter starts silently in the system tray.
+        if !self.initialized_hide && self.hwnd != 0 {
+            self.initialized_hide = true;
+            platform::hide_to_tray(self.hwnd);
+            platform::trim_working_set();
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_millis(1500));
+                platform::trim_working_set();
+            });
+            return;
+        }
+
+        // Drain events from the global hotkey / tray thread
+        while let Ok(ev) = self.rx.try_recv() {
+            match ev {
+                AppEvent::Captured {
+                    desktop,
+                    monitors,
+                    cursor,
+                } => {
+                    let tex = Self::upload_desktop_texture(ctx, &desktop);
+                    let state = OverlayState {
+                        opened_at: now,
+                        drag_start: None,
+                        drag_current: None,
+                        click_ripple: None,
+                        monitors,
+                        initial_cursor: cursor,
+                        vx: desktop.vx,
+                        vy: desktop.vy,
+                        img_w: desktop.width,
+                        img_h: desktop.height,
+                        capture_ms: desktop.capture_ms,
+                    };
+                    self.mode = Mode::Active {
+                        desktop,
+                        tex,
+                        state,
+                        frames_drawn: 0,
+                        revealed: false,
+                    };
+                    ctx.request_repaint();
+                }
+                AppEvent::Cancel => {
+                    if matches!(self.mode, Mode::Active { .. }) {
+                        self.hide_immediately();
+                    }
+                }
+                AppEvent::Quit => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    return;
+                }
+            }
+        }
+
+        match &mut self.mode {
+            Mode::Hidden => {
+                // Early return: zero drawing, zero repaints, 0% CPU at idle.
+                return;
+            }
+            Mode::Active {
+                tex,
+                state,
+                frames_drawn,
+                revealed,
+                ..
+            } => {
+                // Atomically flip layered window alpha 0 -> 255 once frame 0 has been presented
+                // by OpenGL, completely eliminating any white rectangle or swapchain jitter.
+                if !*revealed && *frames_drawn >= 1 {
+                    *revealed = true;
+                    state.opened_at = now;
+                    platform::reveal_overlay(self.hwnd);
+                }
+
+                let mut acts = Vec::new();
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::none())
+                    .show(ctx, |ui| {
+                        overlay::draw(ctx, ui, tex, state, self.show_stats, now, &mut acts);
+                    });
+
+                if !*revealed {
+                    *frames_drawn = frames_drawn.saturating_add(1);
+                    ctx.request_repaint();
+                }
+
+                for act in acts {
+                    match act {
+                        Act::ToggleStats => {
+                            self.show_stats = !self.show_stats;
+                        }
+                        Act::Cancel => {
+                            self.hide_immediately();
+                            break;
+                        }
+                        Act::Commit(sel_rect) => {
+                            let screen = ctx.screen_rect();
+                            if let Mode::Active { desktop, .. } = &self.mode {
+                                let (x0, y0, x1, y1) =
+                                    overlay::selection_pixel_bounds(sel_rect, screen, desktop.width, desktop.height);
+                                if let Some((cw, ch, cropped)) =
+                                    capture::crop_rgba(&desktop.rgba, desktop.width, desktop.height, x0, y0, x1, y1)
+                                {
+                                    clipboard::copy_rgba_to_clipboard(cw, ch, &cropped);
+                                    saver::save_async(cw, ch, cropped);
+                                }
+                            }
+                            self.hide_immediately();
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        tray_hook::request_shutdown();
+    }
+}
+
+fn setup_fonts_and_style(ctx: &egui::Context) {
+    // Load system Segoe UI at startup (0 bytes in binary, EGUI_GUIDE §1.3 & §11.2)
+    let mut fonts = egui::FontDefinitions::default();
+    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf") {
+        fonts
+            .font_data
+            .insert("segoe".into(), egui::FontData::from_owned(bytes));
+        if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+            fam.insert(0, "segoe".into());
+        }
+    }
+    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\seguisb.ttf") {
+        fonts
+            .font_data
+            .insert("segoe_sb".into(), egui::FontData::from_owned(bytes));
+        fonts
+            .families
+            .insert(egui::FontFamily::Name("sb".into()), vec!["segoe_sb".into()]);
+    } else {
+        let fallback = fonts
+            .families
+            .get(&egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        fonts
+            .families
+            .insert(egui::FontFamily::Name("sb".into()), fallback);
+    }
+    ctx.set_fonts(fonts);
+
+    // Own dark theme ourselves (EGUI_GUIDE §11.1)
+    ctx.set_theme(egui::ThemePreference::Dark);
+    ctx.options_mut(|o| {
+        o.zoom_with_keyboard = false;
+    });
+
+    let mut st = (*ctx.style()).clone();
+    st.animation_time = 0.14 * anim::anim_k();
+    ctx.all_styles_mut(|s| *s = st.clone());
+}
+
+fn main() -> eframe::Result<()> {
+    // 1. Single-instance mutex: impossible to ever stack multiple Shutter instances.
+    let _instance_mutex = match platform::ensure_single_instance() {
+        Some(h) => h,
+        None => return Ok(()),
+    };
+
+    // 2. Per-Monitor V2 DPI awareness for exact multi-monitor physical pixel coordinates.
+    platform::enable_per_monitor_dpi();
+
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title(WINDOW_TITLE)
+        .with_inner_size([320.0, 200.0])
+        .with_decorations(false)
+        .with_resizable(false)
+        .with_taskbar(false)
+        .with_always_on_top();
+
+    if let Ok(icon) = image::load_from_memory(include_bytes!("../assets/icon128.png")) {
+        let icon = icon.into_rgba8();
+        viewport = viewport.with_icon(egui::IconData {
+            width: icon.width(),
+            height: icon.height(),
+            rgba: icon.into_raw(),
+        });
+    }
+
+    let options = eframe::NativeOptions {
+        viewport,
+        multisampling: 4,
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        WINDOW_TITLE,
+        options,
+        Box::new(|cc| Ok(Box::new(ShutterApp::new(cc)))),
+    )
+}

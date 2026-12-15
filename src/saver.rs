@@ -1,0 +1,66 @@
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Sender};
+use std::sync::OnceLock;
+
+use crate::platform;
+
+struct SaveJob {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+}
+
+static SAVER_TX: OnceLock<Sender<SaveJob>> = OnceLock::new();
+
+fn sender() -> &'static Sender<SaveJob> {
+    SAVER_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<SaveJob>();
+        std::thread::Builder::new()
+            .name("shutter-saver".into())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    let _ = save_png_atomic(job.width, job.height, job.rgba);
+                }
+            })
+            .expect("spawn saver thread");
+        tx
+    })
+}
+
+/// Queues an RGBA8 screenshot to be saved as a PNG on a background worker thread.
+/// Returns immediately so the overlay can hide in <1 ms.
+pub fn save_async(width: u32, height: u32, rgba: Vec<u8>) {
+    let _ = sender().send(SaveJob { width, height, rgba });
+}
+
+fn next_screenshot_path() -> PathBuf {
+    let dir = platform::screenshots_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let (y, mo, d, h, mi, s) = platform::local_timestamp();
+    let stem = format!("Screenshot {:04}-{:02}-{:02} {:02}{:02}{:02}", y, mo, d, h, mi, s);
+    let first = dir.join(format!("{stem}.png"));
+    if !first.exists() {
+        return first;
+    }
+    for n in 2..1000 {
+        let candidate = dir.join(format!("{stem} ({n}).png"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    first
+}
+
+fn save_png_atomic(width: u32, height: u32, rgba: Vec<u8>) -> Result<PathBuf, String> {
+    let target = next_screenshot_path();
+    let tmp = target.with_extension("png.tmp");
+    let img = image::RgbaImage::from_raw(width, height, rgba)
+        .ok_or_else(|| "invalid RGBA buffer".to_string())?;
+    img.save_with_format(&tmp, image::ImageFormat::Png)
+        .map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &target).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e.to_string()
+    })?;
+    Ok(target)
+}

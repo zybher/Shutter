@@ -1,0 +1,464 @@
+use std::sync::{Arc, Mutex, OnceLock};
+
+use eframe::egui::{self, Color32, Mesh, PaintCallback, Pos2, Rect, Rounding, Shape, Stroke, epaint::Vertex};
+use eframe::egui_glow;
+use eframe::glow::{self, HasContext};
+
+const VERT_SRC: &str = r#"#version 330 core
+out vec2 v_uv;
+void main() {
+    // Fullscreen triangle covering [-1, 1] with v_uv in [0, 1]
+    vec2 pos = vec2(
+        (gl_VertexID == 1) ? 3.0 : -1.0,
+        (gl_VertexID == 2) ? 3.0 : -1.0
+    );
+    v_uv = pos * 0.5 + 0.5;
+    gl_Position = vec4(pos, 0.0, 1.0);
+}
+"#;
+
+const VIGNETTE_FRAG_SRC: &str = r#"#version 330 core
+in vec2 v_uv;
+out vec4 frag_color;
+
+uniform float u_time;
+uniform float u_alpha;
+uniform vec2 u_size;
+uniform float u_pad;
+
+float hash12(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+void main() {
+    // Exact straight-edge pixel distance (crisp 90-degree monitor corners, no rounding)
+    vec2 px = v_uv * u_size;
+    float d_left   = px.x;
+    float d_right  = u_size.x - px.x;
+    float d_bottom = px.y;
+    float d_top    = u_size.y - px.y;
+    float edge_dist = min(min(d_left, d_right), min(d_bottom, d_top));
+
+    // Perimeter angle + spatial coordinates for flowing abstract waves
+    vec2 centered = v_uv - 0.5;
+    float ang = atan(centered.y, centered.x);
+    float t = u_time;
+
+    float w1 = sin(ang * 3.0 - t * 1.45 + v_uv.x * 3.2);
+    float w2 = cos(ang * 5.0 + t * 1.05 - v_uv.y * 4.1);
+    float w3 = sin(ang * 2.0 + t * 0.72 + (v_uv.x + v_uv.y) * 2.6);
+    float wave = 0.45 * w1 + 0.35 * w2 + 0.20 * w3;
+
+    // Flowing aurora thickness along straight monitor edges (u_pad = band scale 0.35..1.0)
+    float min_dim = min(u_size.x, u_size.y);
+    float base_band = clamp(min_dim * 0.044, 26.0, 60.0) * max(u_pad, 0.25);
+    float band = base_band * (1.0 + 0.40 * wave);
+
+    // Soft outer bloom + luminous inner rim
+    float bloom = exp(-edge_dist / max(band, 1.0));
+    float mid_glow = exp(-edge_dist / max(band * 0.36, 1.0));
+    float rim = exp(-edge_dist / 2.8);
+
+    // Light mint / emerald / soft lime-aqua palette
+    vec3 col_mint    = vec3(0.42, 0.96, 0.66);
+    vec3 col_emerald = vec3(0.18, 0.85, 0.54);
+    vec3 col_lime    = vec3(0.70, 1.00, 0.68);
+    vec3 col_rim     = vec3(0.84, 1.00, 0.90);
+
+    float mix1 = 0.5 + 0.5 * sin(ang * 2.0 - t * 0.95 + w2 * 0.8);
+    float mix2 = 0.5 + 0.5 * cos(ang * 4.0 + t * 1.25 - w1 * 0.7);
+    vec3 col = mix(col_emerald, col_mint, mix1);
+    col = mix(col, col_lime, mix2 * 0.40);
+    col = mix(col, col_rim, rim * 0.64);
+
+    float intensity = bloom * 0.42 + mid_glow * 0.32 + rim * 0.55;
+    float alpha = clamp(intensity * (0.88 + 0.14 * wave), 0.0, 0.90) * u_alpha;
+
+    // Subtle +-1/255 dither to prevent 8-bit gradient banding
+    float dither = (hash12(gl_FragCoord.xy + fract(t) * 17.0) - 0.5) / 255.0;
+    alpha = clamp(alpha + dither, 0.0, 1.0);
+
+    frag_color = vec4(col * alpha, alpha);
+}
+"#;
+
+const PILL_GLOW_PAD: f32 = 14.0;
+const CURSOR_QUAD_PAD: f32 = 28.0;
+
+const CURSOR_FRAG_SRC: &str = r#"#version 330 core
+in vec2 v_uv;
+out vec4 frag_color;
+
+uniform float u_time;   // tilt angle in radians
+uniform float u_alpha;
+uniform vec2 u_size;    // quad size in physical pixels
+uniform float u_pad;    // scale * pixels_per_point
+
+// Exact signed distance to a 7-vertex arrow polygon (tip at origin, y pointing down)
+float sd_arrow(vec2 p) {
+    vec2 v[7];
+    v[0] = vec2( 0.0,  0.0);   // tip
+    v[1] = vec2( 0.0, 17.5);   // left corner
+    v[2] = vec2( 4.3, 13.6);   // inner left notch
+    v[3] = vec2( 7.4, 19.6);   // tail bottom-left
+    v[4] = vec2( 9.9, 18.3);   // tail bottom-right
+    v[5] = vec2( 6.8, 12.3);   // inner right notch
+    v[6] = vec2(12.6, 11.9);   // right wing
+
+    float d = dot(p - v[0], p - v[0]);
+    float s = 1.0;
+    for (int i = 0, j = 6; i < 7; j = i, i++) {
+        vec2 e = v[j] - v[i];
+        vec2 w = p - v[i];
+        vec2 b = w - e * clamp(dot(w, e) / dot(e, e), 0.0, 1.0);
+        d = min(d, dot(b, b));
+        bvec3 c = bvec3(p.y >= v[i].y, p.y < v[j].y, e.x * w.y > e.y * w.x);
+        if (all(c) || all(not(c))) s *= -1.0;
+    }
+    return s * sqrt(d);
+}
+
+void main() {
+    // OpenGL v_uv.y = 0 is bottom, 1 is top. Convert to top-down pixels relative to quad center.
+    vec2 px = vec2(v_uv.x * u_size.x, (1.0 - v_uv.y) * u_size.y);
+    // Hotspot sits at quad center so rotating by u_time (tilt) never clips
+    vec2 rel = px - u_size * 0.5;
+
+    // Un-rotate by -tilt so arrow tilts clockwise for positive tilt
+    float c = cos(-u_time);
+    float s = sin(-u_time);
+    vec2 rot = vec2(rel.x * c - rel.y * s, rel.x * s + rel.y * c);
+
+    float scale = max(u_pad, 0.5);
+    vec2 local = rot / scale;
+
+    // Signed distance in physical pixels, with smooth rounded outer corners (r = 0.75 local units)
+    float sd_local = sd_arrow(local) - 0.75;
+    float sd_px = sd_local * scale;
+
+    // Crisp pure-white interior (sd_px <= 0)
+    float fill_mask = 1.0 - smoothstep(-0.55, 0.55, sd_px);
+
+    // Thin, crisp, uniform rounded mint-green stroke (~1.45 physical px * dpi)
+    float stroke_w = 1.45 * (scale / 1.32);
+    float stroke_outer = 1.0 - smoothstep(stroke_w - 0.55, stroke_w + 0.55, sd_px);
+    float stroke_mask = clamp(stroke_outer - fill_mask, 0.0, 1.0);
+
+    // Subtle smooth single-pass exponential drop-shadow glow outside the stroke (zero lumps!)
+    float out_d = max(sd_px - stroke_w, 0.0);
+    float glow_a = exp(-out_d / (4.4 * (scale / 1.32))) * 0.44 * (1.0 - stroke_outer);
+    // Fade smoothly to 0 before quad edge so there is never a hard clip box
+    float max_r = min(u_size.x, u_size.y) * 0.5;
+    float radial_fade = 1.0 - smoothstep(max_r - 6.0, max_r, length(rel));
+    glow_a *= radial_fade;
+
+    if (fill_mask <= 0.001 && stroke_mask <= 0.001 && glow_a <= 0.001) discard;
+
+    vec3 col_white  = vec3(1.0, 1.0, 1.0);
+    vec3 col_stroke = vec3(0.36, 0.94, 0.62);
+    vec3 col_glow   = vec3(0.38, 0.95, 0.64);
+
+    vec3 premul = (col_white * fill_mask + col_stroke * stroke_mask + col_glow * glow_a) * u_alpha;
+    float total_a = clamp((fill_mask + stroke_mask + glow_a) * u_alpha, 0.0, 1.0);
+    frag_color = vec4(premul, total_a);
+}
+"#;
+
+const PILL_FRAG_SRC: &str = r#"#version 330 core
+in vec2 v_uv;
+out vec4 frag_color;
+
+uniform float u_time;
+uniform float u_alpha;
+uniform vec2 u_size;
+uniform float u_pad;
+
+float hash12(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+// Signed distance to a true capsule/pill centered at origin
+float sd_pill(vec2 p, vec2 half_size) {
+    float r = min(half_size.x, half_size.y);
+    vec2 q = abs(p) - (half_size - vec2(r));
+    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+}
+
+void main() {
+    vec2 p = (v_uv - 0.5) * u_size;
+    vec2 half_size = max(u_size * 0.5 - vec2(u_pad), vec2(2.0));
+    float d = sd_pill(p, half_size);
+
+    // Smooth anti-aliased pill interior mask (1px feather)
+    float body_mask = 1.0 - smoothstep(-0.6, 0.6, d);
+
+    // Smooth subtle exponential outer glow (same math as screen-edge vignette, no hard echo ring)
+    float out_d = max(d, 0.0);
+    float edge_fade = 1.0 - smoothstep(u_pad * 0.65, u_pad, out_d);
+    float glow_a = exp(-out_d / 4.8) * 0.34 * edge_fade * (1.0 - body_mask);
+
+    if (body_mask <= 0.001 && glow_a <= 0.001) discard;
+
+    // Fluid animated green liquid-aurora flow across the pill
+    float t = u_time;
+    vec2 uv = clamp((p + half_size) / (half_size * 2.0), 0.0, 1.0);
+    float f1 = sin(uv.x * 5.2 - t * 1.35 + sin(uv.y * 3.8 + t * 0.85) * 0.9);
+    float f2 = cos(uv.x * 3.1 + t * 0.92 - uv.y * 2.6);
+    float f3 = sin((uv.x + uv.y) * 4.4 - t * 1.75);
+    float flow = clamp(0.5 + 0.28 * f1 + 0.16 * f2 + 0.10 * f3, 0.0, 1.0);
+
+    vec3 c_deep   = vec3(0.07, 0.36, 0.23);
+    vec3 c_mid    = vec3(0.13, 0.58, 0.37);
+    vec3 c_bright = vec3(0.28, 0.78, 0.52);
+
+    vec3 body_col = mix(c_deep, c_mid, smoothstep(0.15, 0.75, flow));
+    body_col = mix(body_col, c_bright, smoothstep(0.55, 1.0, flow) * 0.65);
+
+    // Subtle top specular glass sheen
+    float sheen = smoothstep(0.45, 1.0, uv.y) * 0.14;
+    body_col += vec3(0.55, 1.0, 0.78) * sheen;
+
+    // Crisp luminous inner rim border
+    float border = smoothstep(-1.8, -0.5, d) * body_mask;
+    vec3 rim_col = vec3(0.68, 1.0, 0.84);
+    body_col = mix(body_col, rim_col, border * 0.45);
+
+    vec3 glow_col = vec3(0.38, 0.94, 0.64);
+
+    float dither = (hash12(gl_FragCoord.xy + fract(t) * 13.0) - 0.5) / 255.0;
+    float body_a = body_mask * 0.94;
+    float total_a = clamp((body_a + glow_a) * u_alpha + dither, 0.0, 1.0);
+    vec3 premul = (body_col * body_a + glow_col * glow_a) * u_alpha;
+    frag_color = vec4(premul, total_a);
+}
+"#;
+
+struct ShaderProg {
+    program: glow::Program,
+    u_time: Option<glow::UniformLocation>,
+    u_alpha: Option<glow::UniformLocation>,
+    u_size: Option<glow::UniformLocation>,
+    u_pad: Option<glow::UniformLocation>,
+}
+
+struct GlResources {
+    vao: glow::VertexArray,
+    vignette: ShaderProg,
+    pill: ShaderProg,
+    cursor: ShaderProg,
+}
+
+enum GlState {
+    Uninit,
+    Ready(GlResources),
+    Failed,
+}
+
+static GL_STATE: OnceLock<Mutex<GlState>> = OnceLock::new();
+
+fn state_lock() -> &'static Mutex<GlState> {
+    GL_STATE.get_or_init(|| Mutex::new(GlState::Uninit))
+}
+
+unsafe fn compile_one(gl: &glow::Context, frag_src: &str) -> Option<ShaderProg> {
+    let vs = gl.create_shader(glow::VERTEX_SHADER).ok()?;
+    gl.shader_source(vs, VERT_SRC);
+    gl.compile_shader(vs);
+    if !gl.get_shader_compile_status(vs) {
+        gl.delete_shader(vs);
+        return None;
+    }
+
+    let fs = gl.create_shader(glow::FRAGMENT_SHADER).ok()?;
+    gl.shader_source(fs, frag_src);
+    gl.compile_shader(fs);
+    if !gl.get_shader_compile_status(fs) {
+        gl.delete_shader(vs);
+        gl.delete_shader(fs);
+        return None;
+    }
+
+    let program = gl.create_program().ok()?;
+    gl.attach_shader(program, vs);
+    gl.attach_shader(program, fs);
+    gl.link_program(program);
+    gl.detach_shader(program, vs);
+    gl.detach_shader(program, fs);
+    gl.delete_shader(vs);
+    gl.delete_shader(fs);
+
+    if !gl.get_program_link_status(program) {
+        gl.delete_program(program);
+        return None;
+    }
+
+    let u_time = gl.get_uniform_location(program, "u_time");
+    let u_alpha = gl.get_uniform_location(program, "u_alpha");
+    let u_size = gl.get_uniform_location(program, "u_size");
+    let u_pad = gl.get_uniform_location(program, "u_pad");
+
+    Some(ShaderProg {
+        program,
+        u_time,
+        u_alpha,
+        u_size,
+        u_pad,
+    })
+}
+
+unsafe fn init_gl(gl: &glow::Context) -> Option<GlResources> {
+    let vao = gl.create_vertex_array().ok()?;
+    let vignette = compile_one(gl, VIGNETTE_FRAG_SRC)?;
+    let pill = compile_one(gl, PILL_FRAG_SRC)?;
+    let cursor = compile_one(gl, CURSOR_FRAG_SRC)?;
+    Some(GlResources {
+        vao,
+        vignette,
+        pill,
+        cursor,
+    })
+}
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Vignette,
+    Pill,
+    Cursor,
+}
+
+fn draw_shader(p: &egui::Painter, rect: Rect, time_s: f32, alpha: f32, param: f32, kind: Kind) {
+    let callback = PaintCallback {
+        rect,
+        callback: Arc::new(egui_glow::CallbackFn::new(move |info, painter| {
+            let gl = painter.gl();
+            let mut guard = state_lock().lock().unwrap();
+            if matches!(*guard, GlState::Uninit) {
+                *guard = match unsafe { init_gl(gl) } {
+                    Some(res) => GlState::Ready(res),
+                    None => GlState::Failed,
+                };
+            }
+            let GlState::Ready(res) = &*guard else {
+                return;
+            };
+
+            let vp = info.viewport_in_pixels();
+            if vp.width_px <= 0 || vp.height_px <= 0 {
+                return;
+            }
+            let prog = match kind {
+                Kind::Vignette => &res.vignette,
+                Kind::Pill => &res.pill,
+                Kind::Cursor => &res.cursor,
+            };
+
+            unsafe {
+                gl.viewport(vp.left_px, vp.from_bottom_px, vp.width_px, vp.height_px);
+                gl.enable(glow::BLEND);
+                gl.blend_equation_separate(glow::FUNC_ADD, glow::FUNC_ADD);
+                gl.blend_func_separate(
+                    glow::ONE,
+                    glow::ONE_MINUS_SRC_ALPHA,
+                    glow::ONE_MINUS_DST_ALPHA,
+                    glow::ONE,
+                );
+                gl.use_program(Some(prog.program));
+                gl.uniform_1_f32(prog.u_time.as_ref(), time_s);
+                gl.uniform_1_f32(prog.u_alpha.as_ref(), alpha);
+                gl.uniform_2_f32(prog.u_size.as_ref(), vp.width_px as f32, vp.height_px as f32);
+                if let Some(u_pad) = prog.u_pad.as_ref() {
+                    let v = match kind {
+                        Kind::Vignette => param,
+                        Kind::Pill | Kind::Cursor => param * info.pixels_per_point,
+                    };
+                    gl.uniform_1_f32(Some(u_pad), v);
+                }
+                gl.bind_vertex_array(Some(res.vao));
+                gl.draw_arrays(glow::TRIANGLES, 0, 3);
+                gl.bind_vertex_array(None);
+                gl.use_program(None);
+            }
+        })),
+    };
+    p.add(callback);
+}
+
+/// Paints the animated light-green abstract wave vignette around a monitor rect (sharp 90° corners).
+/// `band_scale` smoothly shrinks the glow width (e.g. `1.0` idle -> `0.38` while dragging).
+pub fn paint(p: &egui::Painter, rect: Rect, time_s: f32, alpha: f32, band_scale: f32) {
+    if alpha <= 0.002 || rect.width() < 8.0 || rect.height() < 8.0 {
+        return;
+    }
+    if matches!(*state_lock().lock().unwrap(), GlState::Failed) {
+        paint_fallback_mesh(p, rect, time_s, alpha * band_scale);
+        return;
+    }
+    draw_shader(p, rect, time_s, alpha, band_scale, Kind::Vignette);
+}
+
+/// Paints a true rounded pill capsule filled with a subtle fluid animated green gradient
+/// and a smooth exponential outer glow (zero hard echo ring).
+pub fn paint_fluid_pill(p: &egui::Painter, rect: Rect, time_s: f32, alpha: f32) {
+    if alpha <= 0.002 || rect.width() < 8.0 || rect.height() < 8.0 {
+        return;
+    }
+    if matches!(*state_lock().lock().unwrap(), GlState::Failed) {
+        let r = Rounding::same(rect.height() * 0.5);
+        p.rect_filled(rect, r, Color32::from_rgba_unmultiplied(32, 132, 84, (235.0 * alpha) as u8));
+        p.rect_stroke(
+            rect,
+            r,
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(168, 255, 208, (140.0 * alpha) as u8)),
+        );
+        return;
+    }
+    draw_shader(p, rect.expand(PILL_GLOW_PAD), time_s, alpha, PILL_GLOW_PAD, Kind::Pill);
+}
+
+/// Paints the SDF pure-white arrow cursor with a crisp rounded thin mint-green stroke
+/// and silky single-pass drop-shadow glow (zero vertex lumps, exact hotspot at `pos`).
+pub fn paint_cursor(p: &egui::Painter, pos: Pos2, tilt_rad: f32, scale: f32, alpha: f32) {
+    if alpha <= 0.002 {
+        return;
+    }
+    // Quad centered exactly on `pos` (hotspot) with plenty of room for arrow + glow + tilt
+    let half = CURSOR_QUAD_PAD * scale.max(1.0);
+    let rect = Rect::from_center_size(pos, egui::vec2(half * 2.0, half * 2.0));
+    if matches!(*state_lock().lock().unwrap(), GlState::Failed) {
+        p.circle_filled(pos, 4.0, Color32::WHITE);
+        return;
+    }
+    draw_shader(p, rect, tilt_rad, alpha, scale, Kind::Cursor);
+}
+
+/// Pure-egui feathered edge mesh fallback if GLSL ever fails to compile.
+fn paint_fallback_mesh(p: &egui::Painter, r: Rect, time_s: f32, alpha: f32) {
+    let pulse = 0.85 + 0.15 * (time_s * 2.2).sin();
+    let depth = 44.0 * pulse;
+    let outer = Color32::from_rgba_unmultiplied(110, 245, 168, (175.0 * alpha) as u8);
+    let inner = Color32::TRANSPARENT;
+
+    let mut mesh = Mesh::default();
+    let push_quad = |m: &mut Mesh, a: Pos2, b: Pos2, c: Pos2, d: Pos2, ca: Color32, cb: Color32, cc: Color32, cd: Color32| {
+        let base = m.vertices.len() as u32;
+        for (pos, col) in [(a, ca), (b, cb), (c, cc), (d, cd)] {
+            m.vertices.push(Vertex {
+                pos,
+                uv: egui::epaint::WHITE_UV,
+                color: col,
+            });
+        }
+        m.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    };
+
+    let ir = r.shrink(depth.min(r.width() * 0.4).min(r.height() * 0.4));
+    push_quad(&mut mesh, r.left_top(), r.right_top(), ir.right_top(), ir.left_top(), outer, outer, inner, inner);
+    push_quad(&mut mesh, ir.left_bottom(), ir.right_bottom(), r.right_bottom(), r.left_bottom(), inner, inner, outer, outer);
+    push_quad(&mut mesh, r.left_top(), ir.left_top(), ir.left_bottom(), r.left_bottom(), outer, inner, inner, outer);
+    push_quad(&mut mesh, ir.right_top(), r.right_top(), r.right_bottom(), ir.right_bottom(), inner, outer, outer, inner);
+    p.add(Shape::mesh(mesh));
+}
