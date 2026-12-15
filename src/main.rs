@@ -443,7 +443,6 @@ fn main() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(WINDOW_TITLE)
         .with_inner_size([320.0, 200.0])
-        .with_visible(false)
         .with_decorations(false)
         .with_resizable(false)
         .with_taskbar(false)
