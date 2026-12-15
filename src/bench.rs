@@ -58,6 +58,7 @@ struct TriggerTrace {
     t_trigger: Option<Instant>,
     t_worker_start: Option<Instant>,
     t_capture_done: Option<Instant>,
+    prepare_ms: Option<f32>,
     t_prepare_done: Option<Instant>,
     t_ui_recv: Option<Instant>,
 }
@@ -88,10 +89,11 @@ struct BenchData {
     clipboard_ms: Vec<f32>,
     release_to_clipboard_ms: Vec<f32>,
     png_save_ms: Vec<f32>,
-    // Frame timings (actual wall-clock between revealed frames, plus egui stable_dt)
+    // Frame timings (actual wall-clock between revealed frames, plus egui stable_dt excluding frame#0)
     frame_wall_ms: Vec<f32>,
     frame_egui_dt_ms: Vec<f32>,
     hitches: Vec<String>,
+    reveal_rows: Vec<String>,
     // 3-phase telemetry
     active: PhaseSamples,
     cooldown: PhaseSamples,
@@ -332,11 +334,13 @@ pub fn record_capture(backend: CaptureBackend, capture_ms: f32, swizzle_ms: f32)
     d.swizzle_ms.push(swizzle_ms);
 }
 
-pub fn mark_prepare_done() {
+pub fn mark_prepare_done(prepare_ms: f32) {
     if !is_enabled() {
         return;
     }
-    state().lock().unwrap().trace.t_prepare_done = Some(Instant::now());
+    let mut d = state().lock().unwrap();
+    d.trace.prepare_ms = Some(prepare_ms);
+    d.trace.t_prepare_done = Some(Instant::now());
 }
 
 pub fn record_upload(upload_ms: f32) {
@@ -358,19 +362,27 @@ pub fn mark_revealed() {
     if let Some(t0) = tr.t_trigger {
         let total = now.duration_since(t0).as_secs_f32() * 1000.0;
         d.hotkey_to_reveal_ms.push(total);
-        if let Some(tw) = tr.t_worker_start {
-            d.hook_to_worker_ms.push(tw.duration_since(t0).as_secs_f32() * 1000.0);
-            if let Some(tc) = tr.t_capture_done {
-                d.worker_capture_ms.push(tc.duration_since(tw).as_secs_f32() * 1000.0);
-                if let Some(tp) = tr.t_prepare_done {
-                    d.prepare_win_ms.push(tp.duration_since(tc).as_secs_f32() * 1000.0);
-                    if let Some(tu) = tr.t_ui_recv {
-                        d.win_to_ui_ms.push(tu.duration_since(tp).as_secs_f32() * 1000.0);
-                        d.ui_to_reveal_ms.push(now.duration_since(tu).as_secs_f32() * 1000.0);
-                    }
-                }
-            }
-        }
+        let s1 = tr.t_worker_start.map(|t| t.duration_since(t0).as_secs_f32() * 1000.0).unwrap_or(0.0);
+        let s2 = match (tr.t_worker_start, tr.t_capture_done) {
+            (Some(a), Some(b)) => b.saturating_duration_since(a).as_secs_f32() * 1000.0,
+            _ => 0.0,
+        };
+        let s3 = tr.prepare_ms.unwrap_or(0.0);
+        let s4 = match (tr.t_prepare_done, tr.t_ui_recv) {
+            (Some(a), Some(b)) => b.saturating_duration_since(a).as_secs_f32() * 1000.0,
+            _ => 0.0,
+        };
+        let s5 = tr.t_ui_recv.map(|t| now.saturating_duration_since(t).as_secs_f32() * 1000.0).unwrap_or(0.0);
+
+        d.hook_to_worker_ms.push(s1);
+        d.worker_capture_ms.push(s2);
+        d.prepare_win_ms.push(s3);
+        d.win_to_ui_ms.push(s4);
+        d.ui_to_reveal_ms.push(s5);
+        let idx = d.hotkey_to_reveal_ms.len();
+        d.reveal_rows.push(format!(
+            "  cap#{idx:<2} hook={s1:5.2}ms  cap={s2:5.2}ms  prep={s3:5.2}ms  wait_ui={s4:5.2}ms  ui_rev={s5:5.2}ms  TOTAL={total:6.2}ms"
+        ));
     }
 }
 
@@ -388,10 +400,11 @@ pub fn record_frame(egui_dt_ms: f32, is_dragging: bool) {
         .map(|p| now.duration_since(p).as_secs_f32() * 1000.0);
     d.prev_frame_instant = Some(now);
 
-    d.frame_egui_dt_ms.push(egui_dt_ms);
+    // Exclude frame#0 stale egui_dt from sleep; only record genuine active frame intervals
     if let Some(w) = wall_ms {
         d.frame_wall_ms.push(w);
-        if w > 20.0 || egui_dt_ms > 20.0 {
+        d.frame_egui_dt_ms.push(egui_dt_ms);
+        if w > 20.0 {
             let t_s = d.started_at.map(|s| now.duration_since(s).as_secs_f32()).unwrap_or(0.0);
             let ctx_tag = if fi <= 2 {
                 "wake/first-frame"
@@ -404,11 +417,6 @@ pub fn record_frame(egui_dt_ms: f32, is_dragging: bool) {
                 "  t={t_s:6.2}s  cap#{cap_idx:<2} frame#{fi:<4} wall={w:6.2}ms  egui_dt={egui_dt_ms:6.2}ms  [{ctx_tag}]"
             ));
         }
-    } else if egui_dt_ms > 20.0 {
-        let t_s = d.started_at.map(|s| now.duration_since(s).as_secs_f32()).unwrap_or(0.0);
-        d.hitches.push(format!(
-            "  t={t_s:6.2}s  cap#{cap_idx:<2} frame#0    wall=  N/A   egui_dt={egui_dt_ms:6.2}ms  [first-revealed-frame (stale dt from sleep)]"
-        ));
     }
 }
 
@@ -494,6 +502,12 @@ pub fn flush_report() {
     out.push_str(&fmt_phase("Phase: ACTIVE (overlay open)", &d.active));
     out.push_str(&fmt_phase("Phase: COOLDOWN (0..10s after close)", &d.cooldown));
     out.push_str(&fmt_phase("Phase: TRUE IDLE (>=10s untouched)", &d.true_idle));
+
+    out.push_str(&format!("\n--- Per-Capture Reveal Trace ({} captures) ---\n", d.reveal_rows.len()));
+    for r in &d.reveal_rows {
+        out.push_str(r);
+        out.push('\n');
+    }
 
     out.push_str(&format!("\n--- Frames > 20ms ({} total) ---\n", d.hitches.len()));
     for h in d.hitches.iter().take(40) {

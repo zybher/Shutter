@@ -64,7 +64,12 @@ const TRAY_UID: u32 = 1;
 static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
 static OVERLAY_HWND: AtomicIsize = AtomicIsize::new(0);
 static OVERLAY_ACTIVE: AtomicBool = AtomicBool::new(false);
+static FORCE_BITBLT: AtomicBool = AtomicBool::new(false);
 static LAST_TRIGGER_MS: AtomicU64 = AtomicU64::new(0);
+
+pub fn set_force_bitblt(force: bool) {
+    FORCE_BITBLT.store(force, Ordering::Relaxed);
+}
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 
 static EVENT_TX: OnceLock<Sender<AppEvent>> = OnceLock::new();
@@ -222,17 +227,18 @@ fn trigger_capture_now() {
     let cursor = platform::cursor_pos();
 
     // Zero-copy DXGI Desktop Duplication + WGL_NV_DX_interop2 path (~0.5 ms, 0 MB CPU RAM)
-    if vignette_gl::supports_dx_interop() {
+    if !FORCE_BITBLT.load(Ordering::Relaxed) && vignette_gl::supports_dx_interop() {
         if let Some(frame) = dxgi_capture::capture_gpu() {
             let (vx, vy, vw, vh) = (frame.vx, frame.vy, frame.width as i32, frame.height as i32);
+            let overlay = OVERLAY_HWND.load(Ordering::Relaxed);
+            if overlay != 0 {
+                let t_prep = std::time::Instant::now();
+                platform::prepare_overlay_hidden(overlay, vx, vy, vw, vh);
+                crate::bench::mark_prepare_done(t_prep.elapsed().as_secs_f32() * 1000.0);
+            }
             if let Some(tx) = EVENT_TX.get() {
                 let _ = tx.send(AppEvent::CapturedGpu { frame, cursor });
             }
-            let overlay = OVERLAY_HWND.load(Ordering::Relaxed);
-            if overlay != 0 {
-                platform::prepare_overlay_hidden(overlay, vx, vy, vw, vh);
-            }
-            crate::bench::mark_prepare_done();
             wake_ui();
             return;
         }
@@ -246,6 +252,12 @@ fn trigger_capture_now() {
     let monitors = platform::monitor_rects();
     let (vx, vy, vw, vh) = (desktop.vx, desktop.vy, desktop.width as i32, desktop.height as i32);
 
+    let overlay = OVERLAY_HWND.load(Ordering::Relaxed);
+    if overlay != 0 {
+        let t_prep = std::time::Instant::now();
+        platform::prepare_overlay_hidden(overlay, vx, vy, vw, vh);
+        crate::bench::mark_prepare_done(t_prep.elapsed().as_secs_f32() * 1000.0);
+    }
     if let Some(tx) = EVENT_TX.get() {
         let _ = tx.send(AppEvent::CapturedCpu {
             desktop,
@@ -253,12 +265,6 @@ fn trigger_capture_now() {
             cursor,
         });
     }
-
-    let overlay = OVERLAY_HWND.load(Ordering::Relaxed);
-    if overlay != 0 {
-        platform::prepare_overlay_hidden(overlay, vx, vy, vw, vh);
-    }
-    crate::bench::mark_prepare_done();
     wake_ui();
 }
 

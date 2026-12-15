@@ -49,14 +49,18 @@ struct ShutterApp {
     mode: Mode,
     show_stats: bool,
     initialized_hide: bool,
+    release_idle_secs: Option<f64>,
+    last_hidden_at: Option<f64>,
+    dxgi_released: bool,
+    gl: Option<std::sync::Arc<eframe::glow::Context>>,
 }
 
 impl ShutterApp {
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, force_bitblt: bool, release_idle_secs: Option<f64>) -> Self {
         setup_fonts_and_style(&cc.egui_ctx);
         if let Some(gl) = &cc.gl {
             vignette_gl::precompile(gl);
-            if vignette_gl::supports_dx_interop() {
+            if !force_bitblt && vignette_gl::supports_dx_interop() {
                 if let Some((dev, gen, texes)) = dxgi_capture::warmup_and_get_handles() {
                     vignette_gl::warmup_interop(gl, dev, gen, &texes);
                 }
@@ -72,6 +76,10 @@ impl ShutterApp {
             mode: Mode::Hidden,
             show_stats: false,
             initialized_hide: false,
+            release_idle_secs,
+            last_hidden_at: None,
+            dxgi_released: false,
+            gl: cc.gl.clone(),
         }
     }
 
@@ -86,13 +94,17 @@ impl ShutterApp {
         }
     }
 
-    fn hide_immediately(&mut self) {
+    fn hide_immediately(&mut self, ctx: &egui::Context, now: f64) {
         self.mode = Mode::Hidden;
+        self.last_hidden_at = Some(now);
         vignette_gl::unlock_interop();
         platform::set_window_alpha(self.hwnd, 0);
         tray_hook::set_overlay_active(false);
         platform::hide_to_tray(self.hwnd);
         platform::trim_working_set();
+        if let Some(secs) = self.release_idle_secs {
+            ctx.request_repaint_after(Duration::from_secs_f64(secs + 0.1));
+        }
     }
 
     fn upload_desktop_texture(ctx: &egui::Context, desktop: &CapturedDesktop) -> egui::TextureHandle {
@@ -135,12 +147,16 @@ impl eframe::App for ShutterApp {
         // Hide immediately on first frame so Shutter starts silently in the system tray.
         if !self.initialized_hide && self.hwnd != 0 {
             self.initialized_hide = true;
+            self.last_hidden_at = Some(now);
             platform::hide_to_tray(self.hwnd);
             platform::trim_working_set();
             std::thread::spawn(|| {
                 std::thread::sleep(Duration::from_millis(1500));
                 platform::trim_working_set();
             });
+            if let Some(secs) = self.release_idle_secs {
+                ctx.request_repaint_after(Duration::from_secs_f64(secs + 0.1));
+            }
             return;
         }
 
@@ -148,6 +164,7 @@ impl eframe::App for ShutterApp {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
                 AppEvent::CapturedGpu { frame, cursor } => {
+                    self.dxgi_released = false;
                     bench::record_upload(0.0);
                     let monitors = frame.monitors.iter().map(|m| m.rect).collect();
                     let state = OverlayState {
@@ -202,7 +219,7 @@ impl eframe::App for ShutterApp {
                 }
                 AppEvent::Cancel => {
                     if matches!(self.mode, Mode::Active { .. }) {
-                        self.hide_immediately();
+                        self.hide_immediately(ctx, now);
                     }
                 }
                 AppEvent::Quit => {
@@ -214,7 +231,17 @@ impl eframe::App for ShutterApp {
 
         match &mut self.mode {
             Mode::Hidden => {
-                // Early return: zero drawing, zero repaints, 0% CPU at idle.
+                // Optional idle VRAM release (--release-idle <secs>) to measure warm vs cold tradeoff
+                if let (Some(secs), Some(t_hide)) = (self.release_idle_secs, self.last_hidden_at) {
+                    if !self.dxgi_released && (now - t_hide) >= secs {
+                        self.dxgi_released = true;
+                        if let Some(gl) = &self.gl {
+                            vignette_gl::release_interop(gl);
+                        }
+                        dxgi_capture::release_resources();
+                        platform::trim_working_set();
+                    }
+                }
                 return;
             }
             Mode::Active {
@@ -257,7 +284,7 @@ impl eframe::App for ShutterApp {
                             self.show_stats = !self.show_stats;
                         }
                         Act::Cancel => {
-                            self.hide_immediately();
+                            self.hide_immediately(ctx, now);
                             break;
                         }
                         Act::Commit(sel_rect) => {
@@ -314,7 +341,7 @@ impl eframe::App for ShutterApp {
                                     }
                                 }
                             }
-                            self.hide_immediately();
+                            self.hide_immediately(ctx, now);
                             break;
                         }
                     }
@@ -377,12 +404,22 @@ fn main() -> eframe::Result<()> {
         None => return Ok(()),
     };
 
-    // Optional manual benchmark mode: `--bench <label>`
+    // CLI flags:
+    //   --bench <label>          enable 3-phase manual benchmark logger -> bench_<label>.log
+    //   --bitblt                 force GDI BitBlt fallback path (skip DXGI Desktop Duplication)
+    //   --release-idle <secs>    release DXGI/interop VRAM after <secs> of idle (recreates on next PrtSc)
     let args: Vec<String> = std::env::args().collect();
     if let Some(pos) = args.iter().position(|a| a == "--bench") {
         let label = args.get(pos + 1).cloned().unwrap_or_else(|| "manual".into());
         bench::init(&label);
     }
+    let force_bitblt = args.iter().any(|a| a == "--bitblt");
+    tray_hook::set_force_bitblt(force_bitblt);
+    let release_idle_secs = args
+        .iter()
+        .position(|a| a == "--release-idle")
+        .and_then(|pos| args.get(pos + 1))
+        .and_then(|s| s.parse::<f64>().ok());
 
     // 2. Per-Monitor V2 DPI awareness for exact multi-monitor physical pixel coordinates.
     platform::enable_per_monitor_dpi();
@@ -413,6 +450,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         WINDOW_TITLE,
         options,
-        Box::new(|cc| Ok(Box::new(ShutterApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(ShutterApp::new(cc, force_bitblt, release_idle_secs)))),
     )
 }

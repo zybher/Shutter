@@ -17,6 +17,7 @@ const WS_MAXIMIZEBOX: isize = 0x0001_0000;
 const WS_SYSMENU: isize = 0x0008_0000;
 
 const WS_EX_TOPMOST: isize = 0x0000_0008;
+const WS_EX_TRANSPARENT: isize = 0x0000_0020;
 const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
 const WS_EX_APPWINDOW: isize = 0x0004_0000;
 const WS_EX_LAYERED: isize = 0x0008_0000;
@@ -31,13 +32,17 @@ const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
 
 const SW_HIDE: i32 = 0;
 const SW_SHOWNORMAL: i32 = 1;
-const SW_SHOWMINNOACTIVE: i32 = 7;
-const SW_RESTORE: i32 = 9;
 
 const HWND_TOPMOST: Hwnd = -1;
+const SWP_NOACTIVATE: u32 = 0x0010;
 const SWP_FRAMECHANGED: u32 = 0x0020;
 const SWP_SHOWWINDOW: u32 = 0x0040;
 const SWP_NOOWNERZORDER: u32 = 0x0200;
+
+const SM_XVIRTUALSCREEN: i32 = 76;
+const SM_YVIRTUALSCREEN: i32 = 77;
+const SM_CXVIRTUALSCREEN: i32 = 78;
+const SM_CYVIRTUALSCREEN: i32 = 79;
 
 const HKEY_CURRENT_USER: Hkey = 0x8000_0001u32 as isize;
 const KEY_READ: u32 = 0x20019;
@@ -128,6 +133,7 @@ extern "system" {
     fn SetFocus(hwnd: Hwnd) -> Hwnd;
     fn SetCursor(hcursor: isize) -> isize;
     fn GetCursorPos(pt: *mut Point) -> i32;
+    fn GetSystemMetrics(index: i32) -> i32;
     fn EnumDisplayMonitors(
         hdc: isize,
         clip: *const Rect,
@@ -208,8 +214,9 @@ pub fn find_window_by_title(title: &str) -> Hwnd {
     unsafe { FindWindowW(std::ptr::null(), w.as_ptr()) }
 }
 
-/// Configures the overlay HWND once at startup: disables DWM restore/minimize animations,
-/// removes Windows 11 rounded corners & border, and enables layered alpha for zero-flash reveal.
+/// Configures the overlay HWND once at startup: sets `WS_POPUP`, disables DWM transitions,
+/// removes Windows 11 rounded corners & border, pre-sizes to the full virtual desktop at alpha=0
+/// so the OpenGL swapchain is warm before the first PrintScreen.
 pub fn configure_overlay_window(hwnd: Hwnd) {
     if hwnd == 0 {
         return;
@@ -237,13 +244,35 @@ pub fn configure_overlay_window(hwnd: Hwnd) {
             std::mem::size_of::<u32>() as u32,
         );
 
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        let clean_style = (style & !(WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU))
+            | WS_POPUP;
+        SetWindowLongPtrW(hwnd, GWL_STYLE, clean_style);
+
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         SetWindowLongPtrW(
             hwnd,
             GWL_EXSTYLE,
-            (ex | WS_EX_TOOLWINDOW | WS_EX_LAYERED) & !WS_EX_APPWINDOW,
+            (ex | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT) & !WS_EX_APPWINDOW,
         );
         SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
+
+        // Pre-size once at startup while invisible so the full-desktop GL swapchain is already warm.
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        if vw > 0 && vh > 0 {
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                vx,
+                vy,
+                vw,
+                vh,
+                SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            );
+        }
     }
 }
 
@@ -257,48 +286,38 @@ pub fn set_window_alpha(hwnd: Hwnd, alpha: u8) {
     }
 }
 
-/// Hides the overlay window cleanly without spinning eframe's event loop (see EGUI_GUIDE §2).
-/// Sets alpha to 0 first so Windows/DWM never flashes a white rect on any monitor.
+/// Hides the overlay window cleanly without minimizing (avoids the ~17 ms `SW_RESTORE` DWM penalty
+/// on the next PrintScreen while staying at 0% CPU because `Mode::Hidden` never requests repaints).
 pub fn hide_to_tray(hwnd: Hwnd) {
     if hwnd == 0 {
         return;
     }
     unsafe {
         SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
-        ShowWindow(hwnd, SW_HIDE);
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         SetWindowLongPtrW(
             hwnd,
             GWL_EXSTYLE,
-            (ex | WS_EX_TOOLWINDOW | WS_EX_LAYERED) & !WS_EX_APPWINDOW,
+            (ex | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT) & !WS_EX_APPWINDOW,
         );
-        ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+        ShowWindow(hwnd, SW_HIDE);
     }
 }
 
-/// Positions the overlay across the full multi-monitor virtual desktop while keeping it invisible
-/// (alpha = 0). The UI thread flips alpha to 255 after the first frame is rendered, preventing
-/// any white flash or swapchain jitter on secondary monitors.
+/// Brings the already-sized `WS_POPUP` overlay window back at `alpha = 0` without `SW_RESTORE` or
+/// `SWP_FRAMECHANGED`, cutting window-prepare latency from ~17 ms down to ~1 ms.
 pub fn prepare_overlay_hidden(hwnd: Hwnd, x: i32, y: i32, w: i32, h: i32) {
     if hwnd == 0 {
         return;
     }
     unsafe {
-        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-        let clean_style = (style & !(WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU))
-            | WS_POPUP;
-        SetWindowLongPtrW(hwnd, GWL_STYLE, clean_style);
-
+        SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         SetWindowLongPtrW(
             hwnd,
             GWL_EXSTYLE,
-            (ex | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED) & !WS_EX_APPWINDOW,
+            (ex | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED) & !(WS_EX_APPWINDOW | WS_EX_TRANSPARENT),
         );
-        // Stay completely invisible during restore + resize + first OpenGL paint
-        SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
-
-        ShowWindow(hwnd, SW_RESTORE);
         SetWindowPos(
             hwnd,
             HWND_TOPMOST,
@@ -306,7 +325,7 @@ pub fn prepare_overlay_hidden(hwnd: Hwnd, x: i32, y: i32, w: i32, h: i32) {
             y,
             w,
             h,
-            SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOOWNERZORDER,
+            SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
         );
     }
 }

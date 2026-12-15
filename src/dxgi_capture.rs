@@ -562,8 +562,18 @@ pub fn warmup_and_get_handles() -> Option<(usize, u64, Vec<usize>)> {
     Some((res.d3d_device, res.generation, texes))
 }
 
+/// Drops the D3D11 device, DXGI output duplications, and snapshot textures to release idle VRAM.
+/// Recreated automatically on the next `capture_gpu()` call.
+pub fn release_resources() {
+    let mut guard = lock_capturer().lock().unwrap();
+    *guard = None;
+}
+
 pub fn capture_gpu() -> Option<DxgiCaptureResult> {
     let mut guard = lock_capturer().lock().unwrap();
+    if guard.is_none() {
+        *guard = DxgiCapturer::new();
+    }
     guard.as_mut()?.capture(true)
 }
 
