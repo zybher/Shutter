@@ -1,5 +1,8 @@
 use std::ffi::c_void;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicIsize, Ordering};
+
+static PREV_FG_HWND: AtomicIsize = AtomicIsize::new(0);
 
 pub type Hwnd = isize;
 pub type Handle = isize;
@@ -331,6 +334,11 @@ pub fn hide_to_tray(hwnd: Hwnd) {
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
         );
+        // Cleanly hand focus back to the exact window that was active before PrintScreen
+        let prev = PREV_FG_HWND.swap(0, Ordering::Relaxed);
+        if prev != 0 && prev != hwnd {
+            SetForegroundWindow(prev);
+        }
     }
 }
 
@@ -370,9 +378,10 @@ pub fn reveal_overlay(hwnd: Hwnd) {
         SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
         set_cloak(hwnd, false);
 
-        // Reliably grab keyboard focus so Esc cancels immediately.
+        // Reliably grab keyboard focus so Esc cancels immediately, saving previous foreground window.
         let fg = GetForegroundWindow();
-        if fg != hwnd {
+        if fg != 0 && fg != hwnd {
+            PREV_FG_HWND.store(fg, Ordering::Relaxed);
             let fg_tid = GetWindowThreadProcessId(fg, std::ptr::null_mut());
             let target_tid = GetWindowThreadProcessId(hwnd, std::ptr::null_mut());
             let my_tid = GetCurrentThreadId();
