@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="bgD" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#141e1a"/>
+      <stop offset="100%" stop-color="#080c0a"/>
+    </linearGradient>
+    <radialGradient id="haloBg" cx="60%" cy="52%" r="54%">
+      <stop offset="0%" stop-color="#48eb92" stop-opacity="0.30"/>
+      <stop offset="55%" stop-color="#1ea862" stop-opacity="0.09"/>
+      <stop offset="100%" stop-color="#080c0a" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="trail1" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0%" stop-color="#48eb92" stop-opacity="0"/>
+      <stop offset="45%" stop-color="#5ef2a0" stop-opacity="0.65"/>
+      <stop offset="100%" stop-color="#8cffc0" stop-opacity="0.98"/>
+    </linearGradient>
+    <linearGradient id="trail2" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0%" stop-color="#48eb92" stop-opacity="0"/>
+      <stop offset="45%" stop-color="#5ef2a0" stop-opacity="0.48"/>
+      <stop offset="100%" stop-color="#72f5a8" stop-opacity="0.82"/>
+    </linearGradient>
+    <linearGradient id="trail3" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0%" stop-color="#48eb92" stop-opacity="0"/>
+      <stop offset="50%" stop-color="#48eb92" stop-opacity="0.32"/>
+      <stop offset="100%" stop-color="#5ef2a0" stop-opacity="0.62"/>
+    </linearGradient>
+    <filter id="glow" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="5" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#bgD)" stroke="rgba(110,245,168,0.24)" stroke-width="2.5"/>
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#haloBg)"/>
+
+  <!-- Dynamic curved sweep trails following the cursor's up-right flick, with clean clearance -->
+  <g fill="none" stroke-linecap="round">
+    <path d="M18 45 Q26 37 42 36" stroke="url(#trail1)" stroke-width="4.2"/>
+    <path d="M15 62 Q24 54 39 53" stroke="url(#trail2)" stroke-width="4.0"/>
+    <path d="M19 79 Q26 71 36 70" stroke="url(#trail3)" stroke-width="3.6"/>
+  </g>
+
+  <!-- Slightly shifted right for crisp visual balance with the sweeping trails -->
+  <g transform="translate(5 0) rotate(12 66 64)">
+    <path d="M46 25 L46 93 L63 77 L75 102 L86 96 L74 71 L97 69 Z"
+          fill="none" stroke="#48eb92" stroke-width="11" stroke-linejoin="round" opacity="0.30" filter="url(#glow)"/>
+    <path d="M46 25 L46 93 L63 77 L75 102 L86 96 L74 71 L97 69 Z"
+          fill="#ffffff" stroke="#5ef2a0" stroke-width="4.2" stroke-linejoin="round"/>
+  </g>
+</svg>
