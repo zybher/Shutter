@@ -25,22 +25,23 @@ const WS_EX_LAYERED: isize = 0x0008_0000;
 const LWA_ALPHA: u32 = 0x0000_0002;
 
 const DWMWA_TRANSITIONS_FORCEDISABLED: u32 = 3;
+const DWMWA_CLOAK: u32 = 13;
 const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
 const DWMWA_BORDER_COLOR: u32 = 34;
 const DWMWCP_DONOTROUND: u32 = 1;
 const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
 
-const SW_HIDE: i32 = 0;
 const SW_SHOWNORMAL: i32 = 1;
-const SW_SHOWMINNOACTIVE: i32 = 7;
-const SW_RESTORE: i32 = 9;
+const SW_SHOWNOACTIVATE: i32 = 4;
 
 const HWND_TOPMOST: Hwnd = -1;
+const HWND_BOTTOM: Hwnd = 1;
 const SWP_NOACTIVATE: u32 = 0x0010;
 const SWP_FRAMECHANGED: u32 = 0x0020;
 const SWP_SHOWWINDOW: u32 = 0x0040;
-const SWP_HIDEWINDOW: u32 = 0x0080;
 const SWP_NOOWNERZORDER: u32 = 0x0200;
+const SWP_NOMOVE: u32 = 0x0002;
+const SWP_NOSIZE: u32 = 0x0001;
 
 const SM_XVIRTUALSCREEN: i32 = 76;
 const SM_YVIRTUALSCREEN: i32 = 77;
@@ -217,9 +218,24 @@ pub fn find_window_by_title(title: &str) -> Hwnd {
     unsafe { FindWindowW(std::ptr::null(), w.as_ptr()) }
 }
 
-/// Configures the overlay HWND once at startup: sets `WS_POPUP`, disables DWM transitions,
-/// removes Windows 11 rounded corners & border, pre-sizes to the full virtual desktop at alpha=0
-/// so the OpenGL swapchain is warm before the first PrintScreen.
+fn set_cloak(hwnd: Hwnd, cloak: bool) {
+    if hwnd == 0 {
+        return;
+    }
+    let val: u32 = if cloak { 1 } else { 0 };
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAK,
+            &val as *const u32 as *const c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
+}
+
+/// Configures the overlay HWND once at startup: sets `WS_POPUP`, disables DWM transitions/rounding/border,
+/// cloaks via `DWMWA_CLOAK = TRUE` (invisible even if `eframe` calls `set_visible(true)`!), and pre-sizes
+/// to the full virtual desktop so the GL swapchain is warm before the first PrintScreen.
 pub fn configure_overlay_window(hwnd: Hwnd) {
     if hwnd == 0 {
         return;
@@ -246,6 +262,8 @@ pub fn configure_overlay_window(hwnd: Hwnd) {
             &no_border as *const u32 as *const c_void,
             std::mem::size_of::<u32>() as u32,
         );
+        // Cloak FIRST so the window is 100% invisible to DWM before any resize or frame
+        set_cloak(hwnd, true);
 
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
         let clean_style = (style & !(WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU))
@@ -256,12 +274,10 @@ pub fn configure_overlay_window(hwnd: Hwnd) {
         SetWindowLongPtrW(
             hwnd,
             GWL_EXSTYLE,
-            (ex | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT) & !WS_EX_APPWINDOW,
+            (ex | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT) & !WS_EX_APPWINDOW,
         );
         SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
 
-        // Pre-size once at startup while explicitly HIDDEN so the full-desktop GL swapchain is ready
-        // and never flashes grey over the desktop.
         let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
         let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
         let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
@@ -269,18 +285,18 @@ pub fn configure_overlay_window(hwnd: Hwnd) {
         if vw > 0 && vh > 0 {
             SetWindowPos(
                 hwnd,
-                HWND_TOPMOST,
+                HWND_BOTTOM,
                 vx,
                 vy,
                 vw,
                 vh,
-                SWP_FRAMECHANGED | SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
             );
         }
     }
 }
 
-/// Sets the overlay window's layered opacity (0 = invisible while resizing/uploading, 255 = visible).
+/// Sets the overlay window's layered opacity.
 pub fn set_window_alpha(hwnd: Hwnd, alpha: u8) {
     if hwnd == 0 {
         return;
@@ -290,31 +306,42 @@ pub fn set_window_alpha(hwnd: Hwnd, alpha: u8) {
     }
 }
 
-/// Hides the overlay window cleanly without spinning eframe's event loop (EGUI_GUIDE §2).
-/// `SW_SHOWMINNOACTIVE` keeps idle CPU at 0.00% and lets DWM release ~110 MB of swapchain VRAM.
+/// Keeps the window shown (so `eframe` sleeps cleanly at 0% CPU and never needs `SW_RESTORE`)
+/// while cloaking it via `DWMWA_CLOAK = TRUE` + `WS_EX_TRANSPARENT` (100% invisible & click-through).
 pub fn hide_to_tray(hwnd: Hwnd) {
     if hwnd == 0 {
         return;
     }
     unsafe {
+        set_cloak(hwnd, true);
         SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
-        ShowWindow(hwnd, SW_HIDE);
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         SetWindowLongPtrW(
             hwnd,
             GWL_EXSTYLE,
-            (ex | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT) & !WS_EX_APPWINDOW,
+            (ex | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT) & !(WS_EX_APPWINDOW | WS_EX_TOPMOST),
         );
-        ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        SetWindowPos(
+            hwnd,
+            HWND_BOTTOM,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        );
     }
 }
 
-/// Brings the `WS_POPUP` overlay window back at `alpha = 0` without `SWP_FRAMECHANGED`.
+/// Prepares the already-shown cloaked overlay at `(x, y, w, h)` on `HWND_TOPMOST` while still
+/// cloaked (`DWMWA_CLOAK = TRUE`), skipping `SW_RESTORE` completely!
 pub fn prepare_overlay_hidden(hwnd: Hwnd, x: i32, y: i32, w: i32, h: i32) {
     if hwnd == 0 {
         return;
     }
     unsafe {
+        set_cloak(hwnd, true);
         SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         SetWindowLongPtrW(
@@ -322,7 +349,6 @@ pub fn prepare_overlay_hidden(hwnd: Hwnd, x: i32, y: i32, w: i32, h: i32) {
             GWL_EXSTYLE,
             (ex | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED) & !(WS_EX_APPWINDOW | WS_EX_TRANSPARENT),
         );
-        ShowWindow(hwnd, SW_RESTORE);
         SetWindowPos(
             hwnd,
             HWND_TOPMOST,
@@ -335,13 +361,14 @@ pub fn prepare_overlay_hidden(hwnd: Hwnd, x: i32, y: i32, w: i32, h: i32) {
     }
 }
 
-/// Atomically reveals the already-painted overlay window and grabs keyboard focus.
+/// Atomically uncloaks the already-painted overlay window and grabs keyboard focus.
 pub fn reveal_overlay(hwnd: Hwnd) {
     if hwnd == 0 {
         return;
     }
     unsafe {
         SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+        set_cloak(hwnd, false);
 
         // Reliably grab keyboard focus so Esc cancels immediately.
         let fg = GetForegroundWindow();
