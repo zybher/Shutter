@@ -52,12 +52,16 @@ fn next_screenshot_path() -> PathBuf {
 }
 
 fn save_png_atomic(width: u32, height: u32, rgba: Vec<u8>) -> Result<PathBuf, String> {
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    use image::ImageEncoder;
+
     let t0 = std::time::Instant::now();
     let target = next_screenshot_path();
     let tmp = target.with_extension("png.tmp");
-    let img = image::RgbaImage::from_raw(width, height, rgba)
-        .ok_or_else(|| "invalid RGBA buffer".to_string())?;
-    img.save_with_format(&tmp, image::ImageFormat::Png)
+    let file = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+    let writer = std::io::BufWriter::new(file);
+    let enc = PngEncoder::new_with_quality(writer, CompressionType::Fast, FilterType::Sub);
+    enc.write_image(&rgba, width, height, image::ExtendedColorType::Rgba8)
         .map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, &target).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);

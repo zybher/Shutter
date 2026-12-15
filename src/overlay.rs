@@ -115,10 +115,16 @@ pub fn draw(
     let open_t = ((now - st.opened_at) / dur).clamp(0.0, 1.0) as f32;
     let dim_k = anim::cubic_out(open_t);
 
-    // Continuous smooth wave & fluid pill animation ONLY while the overlay is open (0% CPU once hidden!)
+    // Keep cursor & drag locked at full native refresh rate; when pointer is completely still,
+    // tick the slow ambient wave at 60 Hz to cut idle-overlay GPU usage on high-refresh displays.
     let elapsed_s = (now - st.opened_at).max(0.0) as f32;
+    let pointer_moved = ctx.input(|i| i.pointer.delta().length_sq() > 0.0);
     if anim::anim_k() > 0.0 {
-        ctx.request_repaint();
+        if open_t < 1.0 || st.drag_start.is_some() || st.click_ripple.is_some() || pointer_moved {
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
     }
 
     let is_dragging = st.drag_start.is_some();

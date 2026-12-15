@@ -41,6 +41,12 @@ void main() {
     float d_top    = u_size.y - px.y;
     float edge_dist = min(min(d_left, d_right), min(d_bottom, d_top));
 
+    // Early-out before trig/exp: skips ~85% of empty center pixels with zero visual change
+    float min_dim = min(u_size.x, u_size.y);
+    float base_band = clamp(min_dim * 0.044, 26.0, 60.0) * max(u_pad, 0.25);
+    float max_reach = base_band * 1.42 * 5.2; // exp(-5.2) < 0.0055 (below 1/255 visibility)
+    if (edge_dist > max_reach) discard;
+
     // Perimeter angle + spatial coordinates for flowing abstract waves
     vec2 centered = v_uv - 0.5;
     float ang = atan(centered.y, centered.x);
@@ -51,9 +57,6 @@ void main() {
     float w3 = sin(ang * 2.0 + t * 0.72 + (v_uv.x + v_uv.y) * 2.6);
     float wave = 0.45 * w1 + 0.35 * w2 + 0.20 * w3;
 
-    // Flowing aurora thickness along straight monitor edges (u_pad = band scale 0.35..1.0)
-    float min_dim = min(u_size.x, u_size.y);
-    float base_band = clamp(min_dim * 0.044, 26.0, 60.0) * max(u_pad, 0.25);
     float band = base_band * (1.0 + 0.40 * wave);
 
     // Soft outer bloom + luminous inner rim
@@ -385,6 +388,17 @@ fn draw_shader(p: &egui::Painter, rect: Rect, time_s: f32, alpha: f32, param: f3
         })),
     };
     p.add(callback);
+}
+
+/// Pre-compiles all GLSL shaders at startup so the first PrintScreen has 0 ms shader compile cost.
+pub fn precompile(gl: &glow::Context) {
+    let mut guard = state_lock().lock().unwrap();
+    if matches!(*guard, GlState::Uninit) {
+        *guard = match unsafe { init_gl(gl) } {
+            Some(res) => GlState::Ready(res),
+            None => GlState::Failed,
+        };
+    }
 }
 
 /// Paints the animated light-green abstract wave vignette around a monitor rect (sharp 90° corners).

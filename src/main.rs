@@ -45,6 +45,9 @@ struct ShutterApp {
 impl ShutterApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         setup_fonts_and_style(&cc.egui_ctx);
+        if let Some(gl) = &cc.gl {
+            vignette_gl::precompile(gl);
+        }
 
         let (tx, rx) = mpsc::channel();
         tray_hook::spawn(tx, cc.egui_ctx.clone());
@@ -335,7 +338,7 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport,
-        multisampling: 4,
+        multisampling: 0,
         ..Default::default()
     };
 
