@@ -403,6 +403,7 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: Hwnd, msg: u32, w_param: usize, l_
                     platform::set_autostart(next);
                 }
                 ID_QUIT => {
+                    crate::bench::flush_report();
                     remove_tray_icon(hwnd);
                     if let Some(tx) = EVENT_TX.get() {
                         let _ = tx.send(AppEvent::Quit);
@@ -413,6 +414,11 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: Hwnd, msg: u32, w_param: usize, l_
                     }
                     wake_ui();
                     PostQuitMessage(0);
+                    // Guarantee process exits cleanly even if winit ignores WM_CLOSE while hidden
+                    std::thread::spawn(|| {
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                        std::process::exit(0);
+                    });
                 }
                 _ => {}
             }
