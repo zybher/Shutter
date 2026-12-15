@@ -52,6 +52,7 @@ fn next_screenshot_path() -> PathBuf {
 }
 
 fn save_png_atomic(width: u32, height: u32, rgba: Vec<u8>) -> Result<PathBuf, String> {
+    let t0 = std::time::Instant::now();
     let target = next_screenshot_path();
     let tmp = target.with_extension("png.tmp");
     let img = image::RgbaImage::from_raw(width, height, rgba)
@@ -62,5 +63,6 @@ fn save_png_atomic(width: u32, height: u32, rgba: Vec<u8>) -> Result<PathBuf, St
         let _ = std::fs::remove_file(&tmp);
         e.to_string()
     })?;
+    crate::bench::record_png_save(t0.elapsed().as_secs_f32() * 1000.0);
     Ok(target)
 }

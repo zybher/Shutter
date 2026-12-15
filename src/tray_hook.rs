@@ -71,6 +71,24 @@ pub fn set_overlay_hwnd(hwnd: Hwnd) {
 
 pub fn set_overlay_active(active: bool) {
     OVERLAY_ACTIVE.store(active, Ordering::Release);
+    crate::bench::set_overlay_active(active);
+}
+
+pub fn trigger_from_bench() {
+    request_capture(0);
+}
+
+pub fn quit_from_bench() {
+    if let Some(tx) = EVENT_TX.get() {
+        let _ = tx.send(AppEvent::Quit);
+    }
+    let overlay = OVERLAY_HWND.load(Ordering::Relaxed);
+    if overlay != 0 {
+        unsafe {
+            PostMessageW(overlay, WM_CLOSE, 0, 0);
+        }
+    }
+    wake_ui();
 }
 
 pub fn request_shutdown() {
@@ -201,6 +219,7 @@ fn request_capture(delay_ms: u64) {
         return;
     }
     LAST_TRIGGER_MS.store(now_ms, Ordering::Release);
+    crate::bench::mark_trigger();
     if let Some(tx) = CAPTURE_TX.get() {
         let _ = tx.send(delay_ms);
     }

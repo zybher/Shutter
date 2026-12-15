@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod anim;
+mod bench;
 mod capture;
 mod clipboard;
 mod overlay;
@@ -133,7 +134,9 @@ impl eframe::App for ShutterApp {
                     monitors,
                     cursor,
                 } => {
+                    let t_up = std::time::Instant::now();
                     let tex = Self::upload_desktop_texture(ctx, &desktop);
+                    bench::record_upload(t_up.elapsed().as_secs_f32() * 1000.0);
                     let state = OverlayState {
                         opened_at: now,
                         drag_start: None,
@@ -186,6 +189,10 @@ impl eframe::App for ShutterApp {
                     *revealed = true;
                     state.opened_at = now;
                     platform::reveal_overlay(self.hwnd);
+                    bench::set_overlay_active(true);
+                    bench::mark_revealed();
+                } else if *revealed {
+                    bench::record_frame(ctx.input(|i| i.stable_dt) * 1000.0);
                 }
 
                 let mut acts = Vec::new();
@@ -210,14 +217,24 @@ impl eframe::App for ShutterApp {
                             break;
                         }
                         Act::Commit(sel_rect) => {
+                            let t_rel = std::time::Instant::now();
                             let screen = ctx.screen_rect();
                             if let Mode::Active { desktop, .. } = &self.mode {
                                 let (x0, y0, x1, y1) =
                                     overlay::selection_pixel_bounds(sel_rect, screen, desktop.width, desktop.height);
+                                let t_crop = std::time::Instant::now();
                                 if let Some((cw, ch, cropped)) =
                                     capture::crop_rgba(&desktop.rgba, desktop.width, desktop.height, x0, y0, x1, y1)
                                 {
+                                    let crop_ms = t_crop.elapsed().as_secs_f32() * 1000.0;
+                                    let t_clip = std::time::Instant::now();
                                     clipboard::copy_rgba_to_clipboard(cw, ch, &cropped);
+                                    let clip_ms = t_clip.elapsed().as_secs_f32() * 1000.0;
+                                    bench::record_commit(
+                                        crop_ms,
+                                        clip_ms,
+                                        t_rel.elapsed().as_secs_f32() * 1000.0,
+                                    );
                                     saver::save_async(cw, ch, cropped);
                                 }
                             }
@@ -231,6 +248,7 @@ impl eframe::App for ShutterApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        bench::flush_report();
         tray_hook::request_shutdown();
     }
 }
@@ -282,6 +300,18 @@ fn main() -> eframe::Result<()> {
         Some(h) => h,
         None => return Ok(()),
     };
+
+    // Optional benchmark mode: `--bench <label>` (manual) or `--bench-auto <label>` (automated 5-cycle stress test)
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(pos) = args.iter().position(|a| a == "--bench" || a == "--bench-auto") {
+        let label = args.get(pos + 1).cloned().unwrap_or_else(|| "run".into());
+        let auto = args[pos] == "--bench-auto";
+        let take_shots = args.iter().any(|a| a == "--shots");
+        bench::init(&label);
+        if auto {
+            bench::spawn_auto_driver(label, take_shots);
+        }
+    }
 
     // 2. Per-Monitor V2 DPI awareness for exact multi-monitor physical pixel coordinates.
     platform::enable_per_monitor_dpi();
